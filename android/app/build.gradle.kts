@@ -16,7 +16,7 @@ android {
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionCode = run
         versionName = "1.0.$run"
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+        ndk { abiFilters += listOf("arm64-v8a") }  // Python 3.13 on Android has no 32-bit ARM build
     }
 
     signingConfigs {

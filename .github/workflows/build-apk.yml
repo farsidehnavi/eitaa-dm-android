@@ -41,8 +41,8 @@ jobs:
         if: failure()
         run: |
           echo "::error title=build-problem::$(grep -n -m1 -B2 -A30 'What went wrong' build.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
-          echo "::error title=build-errors::$(grep -n -iE 'error|exception|no matching|could not' build.log | head -40 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
-          echo "::error title=build-tail::$(tail -n 50 build.log | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+          echo "::error title=build-errors::$(grep -n -iE 'error|exception|no matching|could not' build.log | grep -v -P ':\\tat ' | head -30 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+          echo "::error title=build-tail::$(grep -v -P '^\\tat |^\\s*at ' build.log | tail -n 40 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
       - name: Name the APK
         run: cp android/app/build/outputs/apk/release/*.apk eitaa-dm.apk
       - uses: softprops/action-gh-release@v2
