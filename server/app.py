@@ -29,7 +29,7 @@ import fnceitaa.session_crypto as session_crypto
 from fnceitaa import AccountClient, AccountPeer, PeerKind
 from fnceitaa.account_peers import peer_key
 from fnceitaa.enums import MediaKind
-from fnceitaa.errors import (AccountRPCError, AuthenticationError, PasswordRequiredError,
+from fnceitaa.errors import (AccountRPCError, AuthenticationError, PasswordRequiredError, PeerResolveError,
                              SendMessageUncertainError, SessionRevokedError)
 
 BASE = Path(__file__).parent
@@ -704,6 +704,8 @@ async def import_backup(body: ImportIn):
 
 
 # ---------------------------------------------------------------- media
+READY_WAIT = 4      # seconds to wait for a freshly uploaded file to become copyable
+READY_TRIES = 8
 MEDIA_KINDS = {"photo", "video", "voice", "audio", "file"}
 AUDIO_MIME = {".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".aac": "audio/aac", ".wav": "audio/wav", ".flac": "audio/flac",
               ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg", ".amr": "audio/amr", ".wma": "audio/x-ms-wma"}
@@ -834,6 +836,7 @@ async def send_worker(cid):
     media = json.loads(camp["media"]) if camp["media"] else None
     saved_id = camp["saved_id"]
     fails_in_row = 0
+    not_ready = {}
     set_status(cid, "running")
     try:
         while True:
@@ -860,6 +863,10 @@ async def send_worker(cid):
                     continue
                 db.execute("UPDATE campaigns SET saved_id=? WHERE id=?", (saved_id, cid))
                 db.commit()
+                set_status(cid, "running", "Uploaded. Waiting a moment for Eitaa to make it available...")
+                if await nap(READY_WAIT):
+                    set_status(cid, "stopped")
+                    return
                 set_status(cid, "running")
             row = db.execute(
                 """SELECT s.seq, c.id, c.access_hash, c.name, c.username FROM sends s
@@ -892,6 +899,16 @@ async def send_worker(cid):
                     run_event.clear()
                     continue
                 outcome, error = "failed", exc.rpc_type
+            except PeerResolveError as exc:
+                if media and not_ready.get(row["seq"], 0) < READY_TRIES:
+                    not_ready[row["seq"]] = not_ready.get(row["seq"], 0) + 1
+                    set_status(cid, "running", f"Eitaa says the uploaded file is not ready yet, trying again "
+                                               f"({not_ready[row['seq']]}/{READY_TRIES})...")
+                    if await nap(READY_WAIT):
+                        set_status(cid, "stopped")
+                        return
+                    continue  # the check happens before anything is sent, so retrying cannot duplicate
+                outcome, error = "failed", f"PeerResolveError after {not_ready.get(row['seq'], 0)} retries: {exc}"[:200]
             except SendMessageUncertainError:
                 outcome, error = "uncertain", "Unknown if delivered; not retried to avoid a duplicate"
             except SessionRevokedError:
