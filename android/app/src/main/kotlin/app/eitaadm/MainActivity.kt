@@ -67,7 +67,7 @@ class MainActivity : Activity() {
         }
         web.setDownloadListener { url, _, disposition, mime, _ -> saveDownload(url, disposition, mime) }
 
-        web.loadData("<html><body style='font-family:sans-serif;padding:24px'>Starting...</body></html>", "text/html", "utf-8")
+        web.loadData("<html><body dir='rtl' style='font-family:sans-serif;padding:24px'>در حال راه‌اندازی...</body></html>", "text/html", "utf-8")
         Thread { waitForServerThenLoad() }.start()
         askBatteryOptimization()
     }
@@ -83,7 +83,7 @@ class MainActivity : Activity() {
                 Thread.sleep(500)
             }
         }
-        val error = File(filesDir, "server-error.txt").takeIf { it.exists() }?.readText() ?: "The server did not start."
+        val error = File(filesDir, "server-error.txt").takeIf { it.exists() }?.readText() ?: "سرور راه‌اندازی نشد."
         runOnUiThread {
             web.loadData("<pre>" + TextUtils.htmlEncode(error) + "</pre>", "text/html", "utf-8")
         }
@@ -112,9 +112,9 @@ class MainActivity : Activity() {
                         File(dir, name).outputStream().use { input.copyTo(it) }
                     }
                 }
-                runOnUiThread { Toast.makeText(this, "Saved: $name", Toast.LENGTH_SHORT).show() }
+                runOnUiThread { Toast.makeText(this, "ذخیره شد: $name", Toast.LENGTH_SHORT).show() }
             } catch (e: Exception) {
-                runOnUiThread { Toast.makeText(this, "Download failed: ${e.message}", Toast.LENGTH_LONG).show() }
+                runOnUiThread { Toast.makeText(this, "دانلود ناموفق بود: ${e.message}", Toast.LENGTH_LONG).show() }
             }
         }.start()
     }
@@ -125,12 +125,12 @@ class MainActivity : Activity() {
         if (pm.isIgnoringBatteryOptimizations(packageName) || prefs.getBoolean("asked_battery", false)) return
         prefs.edit().putBoolean("asked_battery", true).apply()
         AlertDialog.Builder(this)
-            .setTitle("Keep sending in the background")
-            .setMessage("Android may stop the app while a long send is running. Allow it to run in the background?")
-            .setPositiveButton("Allow") { _, _ ->
+            .setTitle("ادامه‌ی ارسال در پس‌زمینه")
+            .setMessage("ممکن است اندروید هنگام یک ارسال طولانی برنامه را متوقف کند. اجازه می‌دهید در پس‌زمینه اجرا شود؟")
+            .setPositiveButton("اجازه می‌دهم") { _, _ ->
                 startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
             }
-            .setNegativeButton("Not now", null)
+            .setNegativeButton("فعلاً نه", null)
             .show()
     }
 

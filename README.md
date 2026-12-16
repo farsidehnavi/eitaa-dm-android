@@ -1,6 +1,6 @@
 # Eitaa DM
 
-Dashboard + Android app for one Eitaa account: scan your private chats in batches of 1000, pick recipients,
+Dashboard + Android app (Farsi, right-to-left) for one Eitaa account: scan your private chats in batches of 1000, pick recipients,
 send text, photo, video, voice, audio or any file to all of them. Files are uploaded to your Saved Messages once and
 then copied to each person server-side, so nothing is uploaded again.
 

@@ -88,7 +88,7 @@ class Client(AccountClient):
             self._require_authorized()
             value = (await self._read_rpc("messages.getDialogs", params)).result
             if not isinstance(value, dict) or value.get("_") not in ("messages.dialogs", "messages.dialogsSlice"):
-                raise RuntimeError("Unexpected reply from Eitaa while listing chats")
+                raise RuntimeError("پاسخ غیرمنتظره از ایتا هنگام گرفتن فهرست چت‌ها")
             self._cache_entities(value["users"] + value["chats"])
         return value
 
@@ -119,7 +119,10 @@ for _ddl in ("ALTER TABLE contacts ADD COLUMN batch INTEGER",
              "ALTER TABLE campaigns ADD COLUMN kind TEXT DEFAULT 'text'",
              "ALTER TABLE campaigns ADD COLUMN media TEXT",
              "ALTER TABLE campaigns ADD COLUMN saved_id INTEGER",
-             "ALTER TABLE campaigns ADD COLUMN show_label INTEGER DEFAULT 0"):
+             "ALTER TABLE campaigns ADD COLUMN show_label INTEGER DEFAULT 0",
+             "ALTER TABLE sends ADD COLUMN name TEXT",
+             "ALTER TABLE sends ADD COLUMN username TEXT",
+             "ALTER TABLE sends ADD COLUMN phone TEXT"):
     try:
         db.execute(_ddl)
     except sqlite3.OperationalError:
@@ -165,8 +168,8 @@ async def lifespan(app):
     except Exception as exc:  # offline at boot etc.; the dashboard shows the error
         login["error"] = f"Could not connect: {exc}"
     # a campaign left running when the server stopped comes back paused
-    db.execute("UPDATE campaigns SET status='paused', note='Server restarted; press Resume' WHERE status='running'")
-    db.execute("UPDATE batches SET status='stopped', note='Server restarted; scan this batch again' WHERE status='running'")
+    db.execute("UPDATE campaigns SET status='paused', note='سرور دوباره راه‌اندازی شد؛ «ادامه» را بزنید' WHERE status='running'")
+    db.execute("UPDATE batches SET status='stopped', note='سرور دوباره راه‌اندازی شد؛ این دسته را دوباره اسکن کنید' WHERE status='running'")
     db.commit()
     yield
     for t in (sender["task"],):
@@ -180,16 +183,37 @@ security = HTTPBasic()
 
 def auth(creds: HTTPBasicCredentials = Depends(security)):
     if not secrets.compare_digest(creds.password.encode(), PASSWORD.encode()):
-        raise HTTPException(401, "Wrong password", headers={"WWW-Authenticate": "Basic"})
+        raise HTTPException(401, "رمز اشتباه است", headers={"WWW-Authenticate": "Basic"})
 
 
 def need_login():
     if client is None or not client.is_authorized:
-        raise HTTPException(409, "Log in to Eitaa first")
+        raise HTTPException(409, "ابتدا وارد ایتا شوید")
+
+
+FA_RPC = {
+    "PHONE_CODE_INVALID": "کد واردشده اشتباه است",
+    "PHONE_CODE_EXPIRED": "کد منقضی شده، دوباره کد بگیرید",
+    "PHONE_NUMBER_INVALID": "شماره تلفن نامعتبر است",
+    "PASSWORD_HASH_INVALID": "رمز دومرحله‌ای اشتباه است",
+    "USER_PRIVACY_RESTRICTED": "تنظیمات حریم خصوصی این شخص اجازه ارسال نمی‌دهد",
+    "USER_IS_BLOCKED": "این شخص شما را مسدود کرده است",
+    "INPUT_USER_DEACTIVATED": "حساب این شخص حذف شده است",
+    "USER_DEACTIVATED": "حساب این شخص حذف شده است",
+    "CHAT_WRITE_FORBIDDEN": "اجازه ارسال به این چت وجود ندارد",
+    "PEER_FLOOD": "ایتا ارسال را محدود کرده است",
+    "MESSAGE_ID_INVALID": "پیام منبع پیدا نشد",
+}
+
+
+def fa_rpc(rpc_type):
+    """Farsi text for a known Eitaa error code, with the raw code kept in brackets for support."""
+    return f"{FA_RPC[rpc_type]} ({rpc_type})" if rpc_type in FA_RPC else str(rpc_type)
 
 
 def rpc_msg(exc):
-    return getattr(exc, "rpc_type", None) or str(exc)
+    t = getattr(exc, "rpc_type", None)
+    return fa_rpc(t) if t else str(exc)
 
 
 # ---------------------------------------------------------------- status + login
@@ -232,7 +256,7 @@ class PasswordIn(BaseModel):
 async def login_phone(body: PhoneIn):
     global client
     if client.is_authorized:
-        raise HTTPException(409, "Already logged in")
+        raise HTTPException(409, "قبلاً وارد شده‌اید")
     if login["step"] != "idle":  # drop a half-finished attempt
         client = new_client()
         await client.connect()
@@ -281,7 +305,7 @@ async def logout():
     """Forget the login on this server. Contacts and campaign history stay."""
     global client
     if sender["task"] and not sender["task"].done():
-        raise HTTPException(409, "Stop the running campaign first")
+        raise HTTPException(409, "ابتدا کمپین در حال اجرا را متوقف کنید")
     scan["stop"] = True
     await client.disconnect()
     SESSION_FILE.unlink(missing_ok=True)
@@ -387,14 +411,14 @@ async def run_batch(n):
     try:
         while True:
             if scan["stop"]:
-                set_batch(n, status="stopped", note="Stopped. Scan this batch again to redo it.")
+                set_batch(n, status="stopped", note="متوقف شد. برای تکرار، این دسته را دوباره اسکن کنید.")
                 scan["state"] = "stopped"
                 return False
             try:
                 value = await client.raw_page(anchor)
             except AccountRPCError as exc:
                 if exc.retry_after:
-                    scan["note"] = f"Eitaa asked to wait {exc.retry_after}s, waiting..."
+                    scan["note"] = f"ایتا خواست {exc.retry_after} ثانیه صبر کنیم، در حال انتظار..."
                     await asyncio.sleep(exc.retry_after + 1)
                     scan["note"] = ""
                     continue
@@ -429,7 +453,7 @@ async def run_batch(n):
             else:
                 nxt = next_anchor(unpinned, anchor)
             if nxt is None or nxt == anchor:
-                raise RuntimeError(f"Could not find where to continue after chat {(n - 1) * BATCH + chats}")
+                raise RuntimeError(f"بعد از چت شماره {(n - 1) * BATCH + chats} نتوانستم ادامه را پیدا کنم")
             anchor = nxt
             if chats >= BATCH:
                 end_anchor = anchor
@@ -498,12 +522,12 @@ async def batch_scan(n: int, chain: bool = False):
     global scan_task
     need_login()
     if scan["state"] == "running":
-        raise HTTPException(409, "A batch is already being scanned")
+        raise HTTPException(409, "یک دسته در حال اسکن است")
     row = next((r for r in batch_rows(kv_get("total_chats")) if r["n"] == n), None)
     if row is None:
-        raise HTTPException(404, "No such batch")
+        raise HTTPException(404, "چنین دسته‌ای وجود ندارد")
     if not row["startable"]:
-        raise HTTPException(409, f"Scan batch {n - 1} first (or import its batch file)")
+        raise HTTPException(409, f"ابتدا دسته {n - 1} را اسکن کنید (یا فایل آن را وارد کنید)")
     scan["stop"] = False
     scan["state"] = "running"
     scan_task = asyncio.create_task(batch_worker(n, chain))
@@ -520,7 +544,7 @@ async def scan_stop():
 async def batch_download(n: int):
     b = db.execute("SELECT * FROM batches WHERE n=?", (n,)).fetchone()
     if not b or b["status"] != "done":
-        raise HTTPException(404, "This batch is not finished")
+        raise HTTPException(404, "این دسته هنوز تمام نشده")
     prev = db.execute("SELECT end_anchor FROM batches WHERE n=?", (n - 1,)).fetchone() if n > 1 else None
     rows = db.execute(f"SELECT {','.join(BACKUP_COLS)} FROM contacts WHERE batch=? ORDER BY last_date DESC, id", (n,)).fetchall()
     doc = {"format": "eitaa-dm-batch", "batch": n, "batch_size": BATCH, "total_chats": kv_get("total_chats"),
@@ -563,7 +587,7 @@ def page_summary(value):
 async def diagnose():
     need_login()
     if scan["state"] == "running":
-        raise HTTPException(409, "Stop the scan first")
+        raise HTTPException(409, "ابتدا اسکن را متوقف کنید")
     out = {"saved_people": db.execute("SELECT COUNT(*) FROM contacts").fetchone()[0],
            "saved_by_year": {r[0]: r[1] for r in db.execute(
                "SELECT strftime('%Y', last_date, 'unixepoch') y, COUNT(*) FROM contacts WHERE last_date>0 GROUP BY y")}}
@@ -645,6 +669,23 @@ async def export_contacts(q: str = "", only_phone: bool = False, skip_messaged: 
     return csv_response(["name", "username", "phone", "last_message", "eitaa_id"], out, "contacts.csv")
 
 
+@app.post("/api/contacts/delete_all", dependencies=[Depends(auth)])
+async def delete_all_contacts():
+    """Wipe every saved person and the batch progress. Campaign reports keep the names they were sent with."""
+    if scan["state"] == "running":
+        raise HTTPException(409, "ابتدا اسکن در حال اجرا را متوقف کنید")
+    waiting = db.execute("SELECT COUNT(*) FROM sends s JOIN campaigns c ON c.id=s.campaign_id "
+                         "WHERE s.status='pending' AND c.status IN ('running','paused')").fetchone()[0]
+    if active_campaign() or waiting:
+        raise HTTPException(409, "یک کمپین در حال اجرا یا متوقف‌شده است؛ ابتدا آن را تمام یا «توقف» کنید")
+    n = db.execute("SELECT COUNT(*) FROM contacts").fetchone()[0]
+    db.execute("DELETE FROM contacts")
+    db.execute("DELETE FROM batches")
+    db.execute("DELETE FROM kv WHERE key='total_chats'")
+    db.commit()
+    return {"deleted": n}
+
+
 # ---------------------------------------------------------------- backup / restore
 BACKUP_COLS = ["id", "access_hash", "name", "username", "phone", "last_date", "unread", "is_contact"]
 
@@ -670,9 +711,9 @@ async def import_backup(body: ImportIn):
             n = int(doc["batch"])
             size = int(doc.get("batch_size", BATCH))
         except Exception:
-            raise HTTPException(400, "This is not a batch file made by this dashboard")
+            raise HTTPException(400, "این فایل، فایل دسته‌ای ساخته‌شده توسط این داشبورد نیست")
         if size != BATCH:
-            raise HTTPException(400, f"This file used batches of {size}; this server uses {BATCH}")
+            raise HTTPException(400, f"این فایل با دسته‌های {size}تایی ساخته شده؛ این سرور {BATCH}تایی کار می‌کند")
         rows = [(int(c["id"]), int(c["access_hash"]), c.get("name") or "", c.get("username") or None,
                  c.get("phone") or None, int(c.get("last_date") or 0), int(c.get("unread") or 0),
                  int(c.get("is_contact") or 0), n) for c in doc.get("contacts", [])]
@@ -690,7 +731,7 @@ async def import_backup(body: ImportIn):
         return {"imported": len(rows), "skipped": 0, "batch": n}
     reader = csv.DictReader(io.StringIO(text))
     if not reader.fieldnames or not {"id", "access_hash"} <= set(reader.fieldnames):
-        raise HTTPException(400, "This is not a backup file. Use the Backup button on the dashboard that made it.")
+        raise HTTPException(400, "این فایل پشتیبان نیست. از دکمه «پشتیبان» همین داشبورد استفاده کنید.")
     rows, bad = [], 0
     for r in reader:
         try:
@@ -729,20 +770,20 @@ async def prepare_voice(path: Path):
             ffmpeg, "-y", "-i", str(path), "-vn", "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", str(out),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         if await proc.wait() == 0 and out.exists() and is_ogg_opus(out):
-            return out, "voice", "Converted to a voice message."
-    return path, "audio", ("Could not make a voice message from this file (it needs ffmpeg or an .ogg/.opus file), "
-                           "so it will be sent as an audio file.")
+            return out, "voice", "به پیام صوتی تبدیل شد."
+    return path, "audio", ("نتوانستم این فایل را به پیام صوتی تبدیل کنم (به ffmpeg یا فایل .ogg/.opus نیاز دارد)، "
+                           "پس به صورت فایل صوتی ارسال می‌شود.")
 
 
 @app.post("/api/media", dependencies=[Depends(auth)])
 async def upload_media(request: Request, name: str, kind: str, duration: int = 0, width: int = 0, height: int = 0):
     """Raw file bytes in the body. Stored on the server; sent to Eitaa once, when the campaign starts."""
     if kind not in MEDIA_KINDS:
-        raise HTTPException(400, "Unknown file type")
+        raise HTTPException(400, "نوع فایل نامعتبر است")
     if kind in ("video", "voice") and duration <= 0:
-        raise HTTPException(400, "Could not read the length of this file. Try an .mp4/.webm video or an .ogg/.mp3 audio file")
+        raise HTTPException(400, "طول این فایل خوانده نشد. ویدیوی mp4/webm یا فایل صوتی ogg/mp3 امتحان کنید")
     if kind == "video" and (width <= 0 or height <= 0):
-        raise HTTPException(400, "Could not read the size of this video. Try an .mp4 or .webm file")
+        raise HTTPException(400, "ابعاد این ویدیو خوانده نشد. فایل mp4 یا webm امتحان کنید")
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
     mid = secrets.token_hex(8)
     suffix = Path(name).suffix
@@ -753,10 +794,10 @@ async def upload_media(request: Request, name: str, kind: str, duration: int = 0
             async for chunk in request.stream():
                 size += len(chunk)
                 if size > MAX_UPLOAD:
-                    raise HTTPException(413, "File is larger than 2 GB")
+                    raise HTTPException(413, "حجم فایل بیشتر از ۲ گیگابایت است")
                 f.write(chunk)
         if size == 0:
-            raise HTTPException(400, "The file is empty")
+            raise HTTPException(400, "فایل خالی است")
         note = ""
         if kind == "voice":
             path, kind, note = await prepare_voice(path)
@@ -845,7 +886,7 @@ async def send_worker(cid):
                 set_status(cid, "stopped")
                 return
             if media and not saved_id:  # upload once to Saved Messages; every person then gets a server-side copy
-                set_status(cid, "running", "Uploading the file once to your Saved Messages...")
+                set_status(cid, "running", "در حال آپلود یک‌باره فایل در پیام‌های ذخیره‌شده شما...")
                 try:
                     saved_id = await upload_to_saved(media, camp["text"])
                 except AccountRPCError as exc:
@@ -854,16 +895,16 @@ async def send_worker(cid):
                             set_status(cid, "stopped")
                             return
                         continue
-                    set_status(cid, "paused", f"Upload failed ({exc.rpc_type}). Press Resume to try again.")
+                    set_status(cid, "paused", f"آپلود ناموفق بود ({fa_rpc(exc.rpc_type)}). برای تلاش دوباره «ادامه» را بزنید.")
                     run_event.clear()
                     continue
                 except Exception as exc:
-                    set_status(cid, "paused", f"Upload failed: {exc}. Press Resume to try again.")
+                    set_status(cid, "paused", f"آپلود ناموفق بود: {exc}. برای تلاش دوباره «ادامه» را بزنید.")
                     run_event.clear()
                     continue
                 db.execute("UPDATE campaigns SET saved_id=? WHERE id=?", (saved_id, cid))
                 db.commit()
-                set_status(cid, "running", "Uploaded. Waiting a moment for Eitaa to make it available...")
+                set_status(cid, "running", "آپلود شد. چند لحظه صبر می‌کنیم تا ایتا آن را در دسترس بگذارد...")
                 if await nap(READY_WAIT):
                     set_status(cid, "stopped")
                     return
@@ -888,31 +929,31 @@ async def send_worker(cid):
                     await client.send_message(peer, text)
             except AccountRPCError as exc:
                 if exc.retry_after:
-                    set_status(cid, "running", f"Eitaa asked to wait {exc.retry_after}s")
+                    set_status(cid, "running", f"ایتا خواست {exc.retry_after} ثانیه صبر کنیم")
                     if await nap(exc.retry_after + 1):
                         set_status(cid, "stopped")
                         return
                     set_status(cid, "running")
                     continue  # nothing was sent; retry the same person
                 if exc.rpc_type in ("PEER_FLOOD", "USER_RESTRICTED", "USER_DEACTIVATED_BAN"):
-                    set_status(cid, "paused", f"Eitaa blocked sending ({exc.rpc_type}). Wait, then Resume.")
+                    set_status(cid, "paused", f"ایتا ارسال را متوقف کرد ({fa_rpc(exc.rpc_type)}). کمی صبر کنید، بعد «ادامه» را بزنید.")
                     run_event.clear()
                     continue
-                outcome, error = "failed", exc.rpc_type
+                outcome, error = "failed", fa_rpc(exc.rpc_type)
             except PeerResolveError as exc:
                 if media and not_ready.get(row["seq"], 0) < READY_TRIES:
                     not_ready[row["seq"]] = not_ready.get(row["seq"], 0) + 1
-                    set_status(cid, "running", f"Eitaa says the uploaded file is not ready yet, trying again "
+                    set_status(cid, "running", f"ایتا می‌گوید فایل آپلودشده هنوز آماده نیست، تلاش دوباره "
                                                f"({not_ready[row['seq']]}/{READY_TRIES})...")
                     if await nap(READY_WAIT):
                         set_status(cid, "stopped")
                         return
                     continue  # the check happens before anything is sent, so retrying cannot duplicate
-                outcome, error = "failed", f"PeerResolveError after {not_ready.get(row['seq'], 0)} retries: {exc}"[:200]
+                outcome, error = "failed", f"پیام منبع پس از {not_ready.get(row['seq'], 0)} بار تلاش دوباره در دسترس نبود (PeerResolveError)"
             except SendMessageUncertainError:
-                outcome, error = "uncertain", "Unknown if delivered; not retried to avoid a duplicate"
+                outcome, error = "uncertain", "معلوم نیست رسیده یا نه؛ برای جلوگیری از ارسال تکراری دوباره تلاش نشد"
             except SessionRevokedError:
-                set_status(cid, "paused", "Eitaa logged this account out. Log in again, then Resume.")
+                set_status(cid, "paused", "ایتا این حساب را خارج کرد. دوباره وارد شوید، بعد «ادامه» را بزنید.")
                 run_event.clear()
                 continue
             except Exception as exc:
@@ -923,17 +964,17 @@ async def send_worker(cid):
             fails_in_row = fails_in_row + 1 if outcome == "failed" else 0
             if fails_in_row >= 8:
                 fails_in_row = 0
-                set_status(cid, "paused", "8 failures in a row. Check the failures list, then Resume.")
+                set_status(cid, "paused", "۸ خطای پشت‌سرهم. فهرست مشکلات را ببینید، بعد «ادامه» را بزنید.")
                 run_event.clear()
                 continue
             if await nap(random.uniform(camp["delay_min"], camp["delay_max"])):
                 set_status(cid, "stopped")
                 return
     except asyncio.CancelledError:
-        set_status(cid, "paused", "Server stopped; press Resume")
+        set_status(cid, "paused", "سرور متوقف شد؛ «ادامه» را بزنید")
         raise
     except Exception as exc:
-        set_status(cid, "paused", f"Internal error: {exc}")
+        set_status(cid, "paused", f"خطای داخلی: {exc}")
 
 
 def active_campaign():
@@ -952,15 +993,15 @@ def launch(cid):
 async def create_campaign(body: CampaignIn):
     need_login()
     if active_campaign():
-        raise HTTPException(409, "A campaign is already running. Stop it first.")
+        raise HTTPException(409, "یک کمپین در حال اجراست. ابتدا آن را متوقف کنید.")
     text = body.text.strip()
     media = kv_get(f"media:{body.media_id}") if body.media_id else None
     if body.media_id and not media:
-        raise HTTPException(400, "Upload the file again, it is no longer on the server")
+        raise HTTPException(400, "فایل را دوباره آپلود کنید؛ دیگر روی سرور نیست")
     if not text and not media:
-        raise HTTPException(400, "Write a message first")
+        raise HTTPException(400, "ابتدا پیام را بنویسید")
     if len(text.encode("utf-16-le")) // 2 > (1024 if media else 4096):
-        raise HTTPException(400, f"{'Caption' if media else 'Message'} is longer than {1024 if media else 4096} characters")
+        raise HTTPException(400, f"{'کپشن' if media else 'پیام'} بیشتر از {1024 if media else 4096} کاراکتر است")
     dmin, dmax = max(1.0, body.delay_min), max(body.delay_min, body.delay_max, 1.0)
     where, args, order_by = contact_query(body.q, body.only_phone, body.skip_messaged, body.sort, body.order)
     if body.mode == "ids":
@@ -973,15 +1014,16 @@ async def create_campaign(body: CampaignIn):
         if body.mode in ("first", "random"):
             ids = ids[:max(body.n, 0)]
     else:
-        raise HTTPException(400, "Unknown mode")
+        raise HTTPException(400, "حالت انتخاب نامعتبر است")
     if not ids:
-        raise HTTPException(400, "No recipients selected")
+        raise HTTPException(400, "هیچ گیرنده‌ای انتخاب نشده")
     cur = db.execute("INSERT INTO campaigns(text,created,status,delay_min,delay_max,kind,media,show_label) "
                      "VALUES(?,?,?,?,?,?,?,?)", (text, int(time.time()), "running", dmin, dmax,
                                                  media["kind"] if media else "text",
                                                  json.dumps(media) if media else None, int(body.show_label)))
     cid = cur.lastrowid
-    db.executemany("INSERT OR IGNORE INTO sends(campaign_id,contact_id) VALUES(?,?)", [(cid, i) for i in ids])
+    db.executemany("INSERT OR IGNORE INTO sends(campaign_id,contact_id,name,username,phone) "
+                   "SELECT ?,id,name,username,phone FROM contacts WHERE id=?", [(cid, i) for i in ids])
     db.commit()
     launch(cid)
     return {"id": cid, "recipients": len(ids)}
@@ -997,22 +1039,22 @@ async def campaigns():
 async def campaign_action(cid: int, action: str):
     c = campaign_row(cid)
     if not c:
-        raise HTTPException(404, "No such campaign")
+        raise HTTPException(404, "چنین کمپینی وجود ندارد")
     running = active_campaign() == cid
     if action == "pause" and running:
         run_event.clear()
-        set_status(cid, "paused", "Paused by you")
+        set_status(cid, "paused", "توسط شما متوقف شد")
     elif action == "resume":
         need_login()
         if running:
             run_event.set()
             set_status(cid, "running")
         elif active_campaign():
-            raise HTTPException(409, "Another campaign is running")
+            raise HTTPException(409, "کمپین دیگری در حال اجراست")
         elif c["pending"] > 0:
             launch(cid)
         else:
-            raise HTTPException(409, "Nothing left to send")
+            raise HTTPException(409, "چیزی برای ارسال نمانده")
     elif action == "stop":
         if running:
             stop_event.set()
@@ -1020,14 +1062,15 @@ async def campaign_action(cid: int, action: str):
         else:
             set_status(cid, "stopped")
     else:
-        raise HTTPException(400, "Bad action")
+        raise HTTPException(400, "عملیات نامعتبر")
     return {"ok": True}
 
 
 @app.get("/api/campaigns/{cid}/sends", dependencies=[Depends(auth)])
 async def campaign_sends(cid: int, status: str = "failed", limit: int = 200):
     rows = db.execute(
-        """SELECT c.name, c.username, c.phone, s.status, s.error FROM sends s JOIN contacts c ON c.id=s.contact_id
+        """SELECT COALESCE(c.name, s.name) AS name, COALESCE(c.username, s.username) AS username,
+           COALESCE(c.phone, s.phone) AS phone, s.status, s.error FROM sends s LEFT JOIN contacts c ON c.id=s.contact_id
            WHERE s.campaign_id=? AND s.status=? ORDER BY s.seq LIMIT ?""", (cid, status, min(limit, 1000))).fetchall()
     return [dict(r) for r in rows]
 
@@ -1035,8 +1078,9 @@ async def campaign_sends(cid: int, status: str = "failed", limit: int = 200):
 @app.get("/api/campaigns/{cid}/export.csv", dependencies=[Depends(auth)])
 async def campaign_export(cid: int):
     rows = db.execute(
-        """SELECT c.name, c.username, c.phone, s.status, s.error, s.ts FROM sends s
-           JOIN contacts c ON c.id=s.contact_id WHERE s.campaign_id=? ORDER BY s.seq""", (cid,)).fetchall()
+        """SELECT COALESCE(c.name, s.name) AS name, COALESCE(c.username, s.username) AS username,
+           COALESCE(c.phone, s.phone) AS phone, s.status, s.error, s.ts FROM sends s
+           LEFT JOIN contacts c ON c.id=s.contact_id WHERE s.campaign_id=? ORDER BY s.seq""", (cid,)).fetchall()
     out = [[r["name"], r["username"] or "", r["phone"] or "", r["status"], r["error"],
             time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"])) if r["ts"] else ""] for r in rows]
     return csv_response(["name", "username", "phone", "status", "error", "time"], out, f"campaign-{cid}.csv")

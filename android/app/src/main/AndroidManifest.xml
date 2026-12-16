@@ -10,8 +10,9 @@
 
     <application
         android:allowBackup="false"
+        android:supportsRtl="true"
         android:icon="@drawable/ic_launcher"
-        android:label="Eitaa DM"
+        android:label="ایتا دی‌ام"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:usesCleartextTraffic="true">
 

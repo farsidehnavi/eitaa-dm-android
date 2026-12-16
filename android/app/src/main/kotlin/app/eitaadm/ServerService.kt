@@ -31,7 +31,7 @@ class ServerService : Service() {
             return START_NOT_STICKY
         }
         if (Build.VERSION.SDK_INT >= 26) {
-            val channel = NotificationChannel("server", "Dashboard server", NotificationManager.IMPORTANCE_LOW)
+            val channel = NotificationChannel("server", "سرور داشبورد", NotificationManager.IMPORTANCE_LOW)
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
         val notification = buildNotification()
@@ -57,11 +57,11 @@ class ServerService : Service() {
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "server") else Notification.Builder(this)
         return builder
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Eitaa DM is running")
-            .setContentText("Tap to open the dashboard")
+            .setContentTitle("ایتا دی‌ام در حال اجراست")
+            .setContentText("برای باز کردن داشبورد لمس کنید")
             .setContentIntent(open)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_stat), "Quit", stop).build())
+            .addAction(Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_stat), "خروج", stop).build())
             .build()
     }
 
