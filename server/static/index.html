@@ -405,23 +405,101 @@ function readMeta(file, kind) {  // the browser reads length and size, so the se
     el.onerror = () => done({}); setTimeout(() => done({}), 8000); el.src = url;
   });
 }
+/* ---------- voice: turn any audio into Ogg/Opus in the browser (phones have no ffmpeg) ---------- */
+/* OGG-BEGIN */
+const OGG_T = (() => { const t = new Uint32Array(256); for (let i = 0; i < 256; i++) { let r = (i << 24) >>> 0; for (let j = 0; j < 8; j++) r = (r & 0x80000000) ? (((r << 1) ^ 0x04c11db7) >>> 0) : ((r << 1) >>> 0); t[i] = r; } return t; })();
+function oggCrc(b) { let c = 0; for (let i = 0; i < b.length; i++) c = (((c << 8) >>> 0) ^ OGG_T[((c >>> 24) ^ b[i]) & 255]) >>> 0; return c; }
+function oggPage(serial, seq, granule, flags, packets) {
+  const segs = [];
+  packets.forEach(p => { let n = p.length; while (n >= 255) { segs.push(255); n -= 255; } segs.push(n); });
+  if (segs.length > 255) throw new Error('too many segments for one Ogg page');
+  const body = packets.reduce((a, p) => a + p.length, 0);
+  const out = new Uint8Array(27 + segs.length + body), dv = new DataView(out.buffer);
+  out.set([0x4f, 0x67, 0x67, 0x53, 0, flags]);
+  dv.setUint32(6, granule % 4294967296, true); dv.setUint32(10, Math.floor(granule / 4294967296), true);
+  dv.setUint32(14, serial, true); dv.setUint32(18, seq, true);
+  out[26] = segs.length; out.set(segs, 27);
+  let o = 27 + segs.length; packets.forEach(p => { out.set(p, o); o += p.length; });
+  dv.setUint32(22, oggCrc(out), true);
+  return out;
+}
+function oggOpusBytes(packets, durations, preSkip, pcmSamples, serial) {
+  const enc = new TextEncoder();
+  const head = new Uint8Array(19); head.set(enc.encode('OpusHead')); head[8] = 1; head[9] = 1;
+  const hv = new DataView(head.buffer); hv.setUint16(10, preSkip, true); hv.setUint32(12, 48000, true);
+  const vendor = enc.encode('eitaa-dm'), tags = new Uint8Array(8 + 4 + vendor.length + 4), tv = new DataView(tags.buffer);
+  tags.set(enc.encode('OpusTags')); tv.setUint32(8, vendor.length, true); tags.set(vendor, 12);
+  const pages = [oggPage(serial, 0, 0, 0x02, [head]), oggPage(serial, 1, 0, 0, [tags])];
+  let seq = 2, group = [], segCount = 0, total = 0;
+  const flush = (last) => {
+    if (!group.length) return;
+    const granule = last ? Math.min(total, preSkip + pcmSamples) : total;
+    pages.push(oggPage(serial, seq++, granule, last ? 0x04 : 0, group)); group = []; segCount = 0;
+  };
+  packets.forEach((p, i) => {
+    const need = Math.floor(p.length / 255) + 1;
+    if (segCount + need > 255 || group.length >= 50) flush(false);
+    group.push(p); segCount += need; total += durations[i];
+    if (i === packets.length - 1) flush(true);
+  });
+  const size = pages.reduce((a, p) => a + p.length, 0), out = new Uint8Array(size);
+  let o = 0; pages.forEach(p => { out.set(p, o); o += p.length; });
+  return out;
+}
+/* OGG-END */
+async function toOggOpus(file) {
+  if (!('AudioEncoder' in window) || !('AudioData' in window) || !(window.AudioContext || window.webkitAudioContext)) throw new Error('this browser cannot encode Opus');
+  if (file.size > 80 * 1024 * 1024) throw new Error('file too large to convert');
+  const Ctx = window.AudioContext || window.webkitAudioContext, ctx = new Ctx({sampleRate: 48000});
+  let buf; try { buf = await ctx.decodeAudioData(await file.arrayBuffer()); } finally { ctx.close(); }
+  const n = buf.length, mono = new Float32Array(n);
+  for (let c = 0; c < buf.numberOfChannels; c++) { const d = buf.getChannelData(c); for (let i = 0; i < n; i++) mono[i] += d[i] / buf.numberOfChannels; }
+  const packets = [], durations = []; let preSkip = 312, failure = null;
+  const enc = new AudioEncoder({
+    output: (chunk, meta) => {
+      const b = new Uint8Array(chunk.byteLength); chunk.copyTo(b); packets.push(b);
+      durations.push(chunk.duration ? Math.round(chunk.duration * 48 / 1000) : 960);
+      const d = meta && meta.decoderConfig && meta.decoderConfig.description;
+      if (d && packets.length === 1) { const u = new Uint8Array(d.buffer || d, d.byteOffset || 0, d.byteLength); if (u.length >= 12 && String.fromCharCode(...u.slice(0, 8)) === 'OpusHead') preSkip = u[10] | (u[11] << 8); }
+    },
+    error: e => { failure = e; }
+  });
+  enc.configure({codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000});
+  for (let off = 0; off < n && !failure; off += 960) {
+    const len = Math.min(960, n - off), ad = new AudioData({format: 'f32-planar', sampleRate: 48000, numberOfFrames: len,
+      numberOfChannels: 1, timestamp: Math.round(off * 1e6 / 48000), data: mono.subarray(off, off + len)});
+    enc.encode(ad); ad.close();
+    if (enc.encodeQueueSize > 30) await new Promise(r => setTimeout(r, 0));
+  }
+  await enc.flush(); enc.close();
+  if (failure) throw failure;
+  if (!packets.length) throw new Error('nothing was encoded');
+  const bytes = oggOpusBytes(packets, durations, preSkip, n, (Math.random() * 4294967295) >>> 0);
+  return {blob: new Blob([bytes], {type: 'audio/ogg'}), duration: Math.max(1, Math.ceil(n / 48000))};
+}
+
 $('msgType').onchange = onTypeChange;
 $('mediaFile').onchange = async e => {
   const f = e.target.files[0]; S.media = null; updateSendPanel(); if (!f) return;
-  const kind = $('msgType').value; $('mediaInfo').textContent = 'Reading the file...';
-  const m = await readMeta(f, kind);
-  const q = new URLSearchParams({name: f.name, kind, duration: m.duration || 0, width: m.width || 0, height: m.height || 0});
+  const kind = $('msgType').value; let body = f, name = f.name, m = null, note = '';
+  if (kind === 'voice' && !/\.(ogg|opus)$/i.test(f.name)) {
+    $('mediaInfo').textContent = 'Converting to a voice message...';
+    try { const r = await toOggOpus(f); body = r.blob; name = f.name.replace(/\.[^.]*$/, '') + '.ogg'; m = {duration: r.duration}; }
+    catch (err) { note = 'Could not convert to a voice message here (' + (err.message || err) + ').'; }
+  }
+  if (!m) { $('mediaInfo').textContent = 'Reading the file...'; m = await readMeta(f, kind); }
+  const q = new URLSearchParams({name, kind, duration: m.duration || 0, width: m.width || 0, height: m.height || 0});
   $('upBar').classList.remove('hidden'); $('upBar').firstElementChild.style.width = '0';
   const xhr = new XMLHttpRequest(); xhr.open('POST', '/api/media?' + q);
   xhr.upload.onprogress = ev => { if (ev.lengthComputable) { $('upBar').firstElementChild.style.width = ev.loaded / ev.total * 100 + '%'; $('mediaInfo').textContent = `Uploading to the dashboard: ${fmtSize(ev.loaded)} of ${fmtSize(ev.total)}`; } };
   xhr.onload = () => {
     $('upBar').classList.add('hidden'); let d = {}; try { d = JSON.parse(xhr.responseText); } catch (_) {}
-    if (xhr.status === 200) { S.media = d; $('mediaInfo').textContent = `Ready: ${d.name} (${fmtSize(d.size)}), will be sent as ${KIND_TEXT[d.kind]}.` + (d.note ? ' ' + d.note : ''); }
+    if (xhr.status === 200) { S.media = d; $('mediaInfo').textContent = `Ready: ${d.name} (${fmtSize(d.size)}), will be sent as ${KIND_TEXT[d.kind]}.` + ((note || d.note) ? ' ' + (note ? note + ' ' : '') + (d.note || '') : ''); }
     else $('mediaInfo').textContent = d.detail || `Upload failed (${xhr.status})`;
     updateSendPanel();
   };
   xhr.onerror = () => { $('upBar').classList.add('hidden'); $('mediaInfo').textContent = 'Upload failed. Is the dashboard still running?'; };
-  xhr.send(f);
+  xhr.send(body);
 };
 
 /* ---------- compose ---------- */

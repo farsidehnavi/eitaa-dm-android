@@ -705,6 +705,8 @@ async def import_backup(body: ImportIn):
 
 # ---------------------------------------------------------------- media
 MEDIA_KINDS = {"photo", "video", "voice", "audio", "file"}
+AUDIO_MIME = {".m4a": "audio/mp4", ".mp3": "audio/mpeg", ".aac": "audio/aac", ".wav": "audio/wav", ".flac": "audio/flac",
+              ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg", ".amr": "audio/amr", ".wma": "audio/x-ms-wma"}
 MAX_UPLOAD = 2 * 1024**3
 
 
@@ -776,9 +778,10 @@ async def upload_to_saved(media, caption):
                                       height=media["height"])
     elif kind == "voice":
         msg = await client.send_voice("me", path, caption, duration=media["duration"])
-    elif kind == "audio":
-        msg = await client.send_file("me", path, caption, kind=MediaKind.AUDIO,
-                                     mime_type=mimetypes.guess_type(path)[0] or "audio/mpeg")
+    elif kind == "audio":  # the library cannot send "audio"; an audio file goes as a document with the right type
+        ext = Path(path).suffix.lower()
+        msg = await client.send_file("me", path, caption, kind=MediaKind.DOCUMENT, filename=media["name"],
+                                     mime_type=AUDIO_MIME.get(ext) or mimetypes.guess_type(path)[0] or "audio/mpeg")
     else:
         msg = await client.send_file("me", path, caption, kind=MediaKind.DOCUMENT)
     return getattr(msg, "id", None) or msg["id"]
