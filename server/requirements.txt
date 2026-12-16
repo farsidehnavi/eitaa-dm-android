@@ -1,0 +1,3 @@
+fastapi
+uvicorn
+git+https://github.com/Mehrab-dev/Fnc-Eitaa.git

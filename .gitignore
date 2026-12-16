@@ -1,0 +1,11 @@
+android/app/src/main/python/app.py
+android/app/src/main/python/fnceitaa/
+android/app/src/main/assets/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.jks
+__pycache__/
+data/
+venv/
