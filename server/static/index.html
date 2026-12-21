@@ -55,6 +55,8 @@ td.name{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowra
 .badge.done{color:var(--accent);border-color:var(--accent)}
 .opt{display:grid;grid-template-columns:auto 1fr;gap:4px 8px;align-items:center;margin-bottom:8px}
 .opt input[type=number]{width:90px}
+.opt input[type=text]{width:120px}
+.opt label.daterow{flex-wrap:wrap}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;text-align:center;margin:8px 0}
 .stats b{display:block;font-size:18px}
 .hidden{display:none!important}
@@ -189,9 +191,12 @@ ul.fails li{padding:3px 0;border-bottom:1px solid var(--line)}
     </div>
     <div class="opt"><input type="radio" name="mode" id="mIds" value="ids"><label for="mIds">ردیف‌های تیک‌خورده (<span id="tickCount">0</span>)</label></div>
     <div class="opt"><input type="radio" name="mode" id="mFirst" value="first"><label for="mFirst"><input type="number" id="nFirst" min="1" value="100"> نفر اول لیست</label></div>
+    <div class="opt"><input type="radio" name="mode" id="mLast" value="last"><label for="mLast"><input type="number" id="nLast" min="1" value="10"> نفرات آخر لیست</label></div>
     <div class="opt"><input type="radio" name="mode" id="mRandom" value="random"><label for="mRandom"><input type="number" id="nRandom" min="1" value="100"> نفر تصادفی از لیست</label></div>
     <div class="opt"><input type="radio" name="mode" id="mAll" value="all" checked><label for="mAll">همه‌ی افراد لیست (<span id="allCount">0</span>)</label></div>
-    <p class="muted" style="margin:0 0 10px">«لیست» یعنی نتیجه‌ی جستجو و فیلترهای بخش چت‌های خصوصی.</p>
+    <div class="opt"><input type="radio" name="mode" id="mRange" value="range"><label for="mRange" class="daterow">از تاریخ <input type="text" id="dFrom" dir="ltr" placeholder="۱۴۰۵/۰۱/۰۱" autocomplete="off"> تا تاریخ <input type="text" id="dTo" dir="ltr" placeholder="۱۴۰۵/۰۳/۳۱" autocomplete="off"></label></div>
+    <div class="muted" id="rangeInfo" style="margin:-2px 0 8px;font-size:13px"></div>
+    <p class="muted" style="margin:0 0 10px">«لیست» یعنی نتیجه‌ی جستجو و فیلترهای بخش چت‌های خصوصی. تاریخ‌ها شمسی و بر اساس «آخرین پیام» هر نفر هستند.</p>
     <textarea id="text" placeholder="متن پیام. برای نام کوچک شخص از {name} استفاده کنید." dir="auto"></textarea>
     <div class="muted" id="textInfo" style="text-align:end">0 / 4096</div>
     <div class="row" style="margin:8px 0">
@@ -363,6 +368,7 @@ async function loadContacts(quiet) {
   $('prev').disabled = S.page <= 1; $('next').disabled = S.page >= pages;
   $('pageAll').checked = d.rows.length > 0 && d.rows.every(r => S.ticked.has(r.id));
   $('exportLink').href = '/api/export.csv?' + filterParams();
+  if (typeof refreshRange === 'function' && mode() === 'range') refreshRange();
   updateSendPanel();
 }
 function reloadSoon() { S.page = 1; clearTimeout(loadTimer); loadTimer = setTimeout(loadContacts, 250); }
@@ -525,13 +531,56 @@ window.onShared = async info => {
   } catch (e) { $('mediaInfo').textContent = 'دریافت فایل اشتراکی ناموفق بود: ' + (e.message || e); }
 };
 
+/* ---------- Persian (Jalali) dates ---------- */
+/* JALALI-BEGIN */
+function j2g(jy, jm, jd) {  // Jalali -> Gregorian [year, month, day]
+  jy += 1595;
+  let days = -355668 + 365 * jy + Math.floor(jy / 33) * 8 + Math.floor(((jy % 33) + 3) / 4) + jd + (jm < 7 ? (jm - 1) * 31 : (jm - 7) * 30 + 186);
+  let gy = 400 * Math.floor(days / 146097); days %= 146097;
+  if (days > 36524) { gy += 100 * Math.floor(--days / 36524); days %= 36524; if (days >= 365) days++; }
+  gy += 4 * Math.floor(days / 1461); days %= 1461;
+  if (days > 365) { gy += Math.floor((days - 1) / 365); days = (days - 1) % 365; }
+  let gd = days + 1;
+  const sal = [0, 31, ((gy % 4 === 0 && gy % 100 !== 0) || gy % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  let gm = 0; while (gm < 13 && gd > sal[gm]) { gd -= sal[gm]; gm++; }
+  return [gy, gm, gd];
+}
+const toAscii = s => String(s).replace(/[۰-۹]/g, c => c.charCodeAt(0) - 0x06F0).replace(/[٠-٩]/g, c => c.charCodeAt(0) - 0x0660);
+function parseJalali(s) {  // "1405/03/20", "۱۴۰۵-۳-۲۰" or "14050320"  ->  {y, m, d} or null
+  s = toAscii(s).trim();
+  const m = s.match(/^(\d{4})(\d{2})(\d{2})$/) || s.match(/^(\d{4})\D+(\d{1,2})\D+(\d{1,2})$/);
+  return m ? {y: +m[1], m: +m[2], d: +m[3]} : null;
+}
+function persianParts(dt) {  // what the browser itself says this date is in the Persian calendar
+  const parts = new Intl.DateTimeFormat('en-US-u-ca-persian-nu-latn', {year: 'numeric', month: 'numeric', day: 'numeric'}).formatToParts(dt);
+  const get = type => +parts.find(x => x.type === type).value;
+  return {y: get('year'), m: get('month'), d: get('day')};
+}
+/* JALALI-END */
+function jalaliToEpoch(s, endOfDay) {  // seconds since 1970 in the phone's time zone, or NaN when the date does not exist
+  const p = parseJalali(s); if (!p || p.m < 1 || p.m > 12 || p.d < 1 || p.d > 31) return NaN;
+  const [gy, gm, gd] = j2g(p.y, p.m, p.d);
+  const dt = endOfDay ? new Date(gy, gm - 1, gd, 23, 59, 59) : new Date(gy, gm - 1, gd, 0, 0, 0);
+  const back = persianParts(dt);
+  return back.y === p.y && back.m === p.m && back.d === p.d ? Math.floor(dt.getTime() / 1000) : NaN;
+}
+function dateBounds() {
+  const a = $('dFrom').value.trim(), b = $('dTo').value.trim(), r = {from: 0, to: 0, empty: !a && !b, error: ''};
+  if (a) { r.from = jalaliToEpoch(a, false); if (isNaN(r.from)) r.error = 'تاریخ شروع نامعتبر است. نمونه: ۱۴۰۵/۰۳/۲۰'; }
+  if (b && !r.error) { r.to = jalaliToEpoch(b, true); if (isNaN(r.to)) r.error = 'تاریخ پایان نامعتبر است. نمونه: ۱۴۰۵/۰۳/۲۰'; }
+  if (!r.error && r.from && r.to && r.from > r.to) r.error = 'تاریخ شروع بعد از تاریخ پایان است.';
+  return r;
+}
+const fmtLong = ts => new Date(ts * 1000).toLocaleDateString('fa-IR', {year: 'numeric', month: 'long', day: 'numeric'});
+
 /* ---------- compose ---------- */
 function mode() { return document.querySelector('input[name=mode]:checked').value; }
 function recipientCount() {
   const m = mode();
   if (m === 'ids') return S.ticked.size;
   if (m === 'all') return S.total;
-  return Math.min(S.total, Math.max(0, Number($(m === 'first' ? 'nFirst' : 'nRandom').value) || 0));
+  if (m === 'range') return S.rangeCount || 0;
+  return Math.min(S.total, Math.max(0, Number($({first: 'nFirst', last: 'nLast', random: 'nRandom'}[m]).value) || 0));
 }
 function updateSendPanel() {
   $('tickCount').textContent = nf(S.ticked.size);
@@ -542,16 +591,39 @@ function updateSendPanel() {
   $('eta').textContent = n ? `حدود ${fmtDur(n * ((dMin + dMax) / 2 + 0.7))} برای ارسال به ${nf(n)} نفر.` : '';
   $('startBtn').textContent = n ? `ارسال به ${nf(n)} نفر` : 'ارسال';
   const haveContent = $('msgType').value === 'text' ? !!$('text').value.trim() : !!S.media;
-  $('startBtn').disabled = !S.loggedIn || !n || !haveContent || S.hasActive;
+  const badRange = mode() === 'range' && (dateBounds().error || dateBounds().empty);
+  $('startBtn').disabled = !S.loggedIn || !n || !haveContent || S.hasActive || badRange;
 }
 document.querySelectorAll('#sendPanel input, #sendPanel textarea').forEach(el => el.addEventListener('input', updateSendPanel));
 $('nFirst').addEventListener('focus', () => $('mFirst').checked = true);
+$('nLast').addEventListener('focus', () => { $('mLast').checked = true; refreshRange(); });
+['dFrom', 'dTo'].forEach(id => {
+  $(id).addEventListener('focus', () => { $('mRange').checked = true; refreshRange(); });
+  $(id).addEventListener('input', refreshRange);
+});
+document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', refreshRange));
+
+let rangeTimer = null;
+function refreshRange() {  // explain the chosen dates and ask the server how many people fall inside them
+  const b = dateBounds(), info = $('rangeInfo');
+  info.className = b.error ? 'err' : 'muted';
+  info.textContent = b.error || (b.empty ? '' : b.from && b.to ? `از ${fmtLong(b.from)} تا ${fmtLong(b.to)}` : b.from ? `از ${fmtLong(b.from)} به بعد` : `تا ${fmtLong(b.to)}`);
+  clearTimeout(rangeTimer);
+  if (mode() !== 'range' || b.error || b.empty) { S.rangeCount = 0; updateSendPanel(); return; }
+  rangeTimer = setTimeout(async () => {
+    try { S.rangeCount = (await api('/api/contacts?' + filterParams({date_from: b.from, date_to: b.to, page: 1, size: 10}))).total; }
+    catch (e) { S.rangeCount = 0; }
+    if (mode() === 'range') info.textContent += ` — ${nf(S.rangeCount)} نفر`;
+    updateSendPanel();
+  }, 250);
+}
 $('nRandom').addEventListener('focus', () => $('mRandom').checked = true);
 $('startBtn').onclick = async () => {
   const n = recipientCount();
   if (!confirm(`این پیام برای ${nf(n)} نفر ارسال شود؟ هر لحظه می‌توانید متوقف کنید، اما پیام‌های ارسال‌شده پس گرفته نمی‌شوند.`)) return;
   $('sendErr').textContent = '';
-  const body = {text: $('text').value, mode: mode(), ids: [...S.ticked], n: Number(mode() === 'first' ? $('nFirst').value : $('nRandom').value) || 0,
+  const body = {text: $('text').value, mode: mode(), ids: [...S.ticked], n: Number($({first: 'nFirst', last: 'nLast', random: 'nRandom'}[mode()] || 'nFirst').value) || 0,
+    date_from: mode() === 'range' ? dateBounds().from : 0, date_to: mode() === 'range' ? dateBounds().to : 0,
     q: $('q').value, only_phone: $('onlyPhone').checked, skip_messaged: $('skipMessaged').checked, sort: $('sort').value, order: S.order,
     delay_min: Number($('dMin').value) || 6, delay_max: Number($('dMax').value) || 14,
     media_id: $('msgType').value === 'text' ? null : (S.media && S.media.id), show_label: $('showLabel').checked};

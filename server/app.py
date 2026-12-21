@@ -613,7 +613,7 @@ async def diagnose():
 
 
 # ---------------------------------------------------------------- contacts list
-def contact_query(q="", only_phone=False, skip_messaged=False, sort="last_date", order="desc"):
+def contact_query(q="", only_phone=False, skip_messaged=False, sort="last_date", order="desc", date_from=0, date_to=0):
     where, args = ["1=1"], []
     if q.strip():
         like = f"%{q.strip()}%"
@@ -623,6 +623,14 @@ def contact_query(q="", only_phone=False, skip_messaged=False, sort="last_date",
         where.append("phone IS NOT NULL AND phone!=''")
     if skip_messaged:
         where.append("id NOT IN (SELECT contact_id FROM sends WHERE status='sent')")
+    if date_from > 0 or date_to > 0:  # date of the person's last message; people with no known date never match
+        where.append("last_date>0")
+        if date_from > 0:
+            where.append("last_date>=?")
+            args.append(date_from)
+        if date_to > 0:
+            where.append("last_date<=?")
+            args.append(date_to)
     col = sort if sort in ("last_date", "name", "unread", "id") else "last_date"
     direction = "ASC" if order == "asc" else "DESC"
     return " AND ".join(where), args, f"{col} {direction}, id {direction}"
@@ -630,8 +638,9 @@ def contact_query(q="", only_phone=False, skip_messaged=False, sort="last_date",
 
 @app.get("/api/contacts", dependencies=[Depends(auth)])
 async def contacts(q: str = "", only_phone: bool = False, skip_messaged: bool = False,
-                   sort: str = "last_date", order: str = "desc", page: int = 1, size: int = 50):
-    where, args, order_by = contact_query(q, only_phone, skip_messaged, sort, order)
+                   sort: str = "last_date", order: str = "desc", page: int = 1, size: int = 50,
+                   date_from: int = 0, date_to: int = 0):
+    where, args, order_by = contact_query(q, only_phone, skip_messaged, sort, order, date_from, date_to)
     total = db.execute(f"SELECT COUNT(*) FROM contacts WHERE {where}", args).fetchone()[0]
     size = max(10, min(size, 200))
     rows = db.execute(
@@ -654,8 +663,9 @@ def csv_response(header, rows, filename):
 
 @app.get("/api/export.csv", dependencies=[Depends(auth)])
 async def export_contacts(q: str = "", only_phone: bool = False, skip_messaged: bool = False,
-                          sort: str = "last_date", order: str = "desc", unique_phone: bool = True):
-    where, args, order_by = contact_query(q, only_phone, skip_messaged, sort, order)
+                          sort: str = "last_date", order: str = "desc", unique_phone: bool = True,
+                          date_from: int = 0, date_to: int = 0):
+    where, args, order_by = contact_query(q, only_phone, skip_messaged, sort, order, date_from, date_to)
     rows = db.execute(f"SELECT id,name,username,phone,last_date FROM contacts WHERE {where} ORDER BY {order_by}",
                       args).fetchall()
     out, seen = [], set()
@@ -833,7 +843,7 @@ async def upload_to_saved(media, caption):
 # ---------------------------------------------------------------- campaigns
 class CampaignIn(BaseModel):
     text: str
-    mode: str  # ids | first | random | all
+    mode: str  # ids | first | last | random | all | range
     ids: list[int] = []
     n: int = 0
     q: str = ""
@@ -845,6 +855,8 @@ class CampaignIn(BaseModel):
     delay_max: float = 14
     media_id: Optional[str] = None
     show_label: bool = False
+    date_from: int = 0   # mode "range": first day, as seconds since 1970 (0 = no limit)
+    date_to: int = 0     # mode "range": last day, end of that day (0 = no limit)
 
 
 def campaign_row(cid):
@@ -1003,16 +1015,24 @@ async def create_campaign(body: CampaignIn):
     if len(text.encode("utf-16-le")) // 2 > (1024 if media else 4096):
         raise HTTPException(400, f"{'کپشن' if media else 'پیام'} بیشتر از {1024 if media else 4096} کاراکتر است")
     dmin, dmax = max(1.0, body.delay_min), max(body.delay_min, body.delay_max, 1.0)
-    where, args, order_by = contact_query(body.q, body.only_phone, body.skip_messaged, body.sort, body.order)
+    dfrom, dto = (max(body.date_from, 0), max(body.date_to, 0)) if body.mode == "range" else (0, 0)
+    if body.mode == "range":
+        if dfrom <= 0 and dto <= 0:
+            raise HTTPException(400, "حداقل یکی از دو تاریخ را وارد کنید")
+        if dfrom > 0 and dto > 0 and dfrom > dto:
+            raise HTTPException(400, "تاریخ شروع بعد از تاریخ پایان است")
+    where, args, order_by = contact_query(body.q, body.only_phone, body.skip_messaged, body.sort, body.order, dfrom, dto)
     if body.mode == "ids":
         ids = list(dict.fromkeys(body.ids))
-    elif body.mode in ("first", "random", "all"):
+    elif body.mode in ("first", "last", "random", "all", "range"):
         rows = db.execute(f"SELECT id FROM contacts WHERE {where} ORDER BY {order_by}", args).fetchall()
         ids = [r["id"] for r in rows]
         if body.mode == "random":
             random.shuffle(ids)
         if body.mode in ("first", "random"):
             ids = ids[:max(body.n, 0)]
+        elif body.mode == "last":   # the end of the list, in the order the list is shown
+            ids = ids[-body.n:] if body.n > 0 else []
     else:
         raise HTTPException(400, "حالت انتخاب نامعتبر است")
     if not ids:
