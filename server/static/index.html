@@ -482,10 +482,10 @@ async function toOggOpus(file) {
 }
 
 $('msgType').onchange = onTypeChange;
-$('mediaFile').onchange = async e => {
-  const f = e.target.files[0]; S.media = null; updateSendPanel(); if (!f) return;
+async function processMediaFile(f) {
+  S.media = null; updateSendPanel(); if (!f) return;
   const kind = $('msgType').value; let body = f, name = f.name, m = null, note = '';
-  if (kind === 'voice' && !/\.(ogg|opus)$/i.test(f.name)) {
+  if (kind === 'voice' && !/\.(ogg|oga|opus)$/i.test(f.name)) {
     $('mediaInfo').textContent = 'در حال تبدیل به پیام صوتی...';
     try { const r = await toOggOpus(f); body = r.blob; name = f.name.replace(/\.[^.]*$/, '') + '.ogg'; m = {duration: r.duration}; }
     catch (err) { note = 'تبدیل به پیام صوتی اینجا ممکن نشد (' + (err.message || err) + ').'; }
@@ -503,6 +503,26 @@ $('mediaFile').onchange = async e => {
   };
   xhr.onerror = () => { $('upBar').classList.add('hidden'); $('mediaInfo').textContent = 'آپلود ناموفق بود. آیا داشبورد هنوز اجرا می‌شود؟'; };
   xhr.send(body);
+}
+$('mediaFile').onchange = e => processMediaFile(e.target.files[0]);
+
+/* ---------- files and text shared from other apps (Android share sheet) ---------- */
+function focusCompose() { $('sendPanel').scrollIntoView({behavior: 'smooth', block: 'start'}); }
+window.onShared = async info => {
+  if (!info.id) {  // plain text was shared
+    $('msgType').value = 'text'; onTypeChange(); $('text').value = info.text || ''; updateSendPanel(); focusCompose(); return;
+  }
+  const mime = (info.mime || '').toLowerCase(), name = info.name || 'file';
+  const kind = mime.startsWith('audio/') || mime === 'application/ogg' ? 'voice' : mime.startsWith('image/') ? 'photo'
+    : mime.startsWith('video/') ? 'video' : /\.(ogg|oga|opus|m4a|mp3|aac|amr|wav)$/i.test(name) ? 'voice' : 'file';
+  $('msgType').value = kind; onTypeChange(); focusCompose();
+  $('mediaInfo').textContent = 'در حال دریافت فایل اشتراکی...';
+  try {
+    const r = await fetch('/__shared/' + info.id);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const blob = await r.blob();
+    await processMediaFile(new File([blob], name, {type: blob.type || mime}));
+  } catch (e) { $('mediaInfo').textContent = 'دریافت فایل اشتراکی ناموفق بود: ' + (e.message || e); }
 };
 
 /* ---------- compose ---------- */

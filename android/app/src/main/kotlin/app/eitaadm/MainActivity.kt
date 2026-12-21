@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Base64
@@ -18,18 +19,28 @@ import android.webkit.HttpAuthHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : Activity() {
     private lateinit var web: WebView
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+
+    // files shared to this app from other apps: id -> (content uri, mime type)
+    private val shared = ConcurrentHashMap<Int, Pair<Uri, String>>()
+    private var nextShareId = 1
+    private var pendingShare: String? = null   // JSON for window.onShared in the page
+    private var pageReady = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -46,6 +57,30 @@ class MainActivity : Activity() {
         web.webViewClient = object : WebViewClient() {
             override fun onReceivedHttpAuthRequest(view: WebView, handler: HttpAuthHandler, host: String, realm: String) {
                 handler.proceed("app", Config.password(this@MainActivity))
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                pageReady = false
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (url.startsWith("http://127.0.0.1:${Config.PORT}")) {
+                    pageReady = true
+                    deliverShare()
+                }
+            }
+
+            /** The page fetches a shared file from /__shared/<id>; we stream it straight from the sharing app. */
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val path = request.url.path ?: return null
+                if (!path.startsWith("/__shared/")) return null
+                val (uri, mime) = shared[path.removePrefix("/__shared/").toIntOrNull() ?: return null] ?: return null
+                return try {
+                    val stream = contentResolver.openInputStream(uri) ?: return null
+                    WebResourceResponse(mime, null, 200, "OK", mapOf("Cache-Control" to "no-store"), stream)
+                } catch (e: Exception) {
+                    null
+                }
             }
         }
         web.webChromeClient = object : WebChromeClient() {
@@ -70,6 +105,51 @@ class MainActivity : Activity() {
         web.loadData("<html><body dir='rtl' style='font-family:sans-serif;padding:24px'>در حال راه‌اندازی...</body></html>", "text/html", "utf-8")
         Thread { waitForServerThenLoad() }.start()
         askBatteryOptimization()
+        handleShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun displayName(uri: Uri): String? = try {
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (c.moveToFirst() && col >= 0) c.getString(col) else null
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Something was shared to us (a voice note, photo, video, file or text): hand it to the page. */
+    private fun handleShareIntent(i: Intent?) {
+        if (i == null || i.action != Intent.ACTION_SEND) return
+        @Suppress("DEPRECATION")
+        val uri: Uri? = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                        else i.getParcelableExtra(Intent.EXTRA_STREAM)
+        val json = JSONObject()
+        if (uri == null) {
+            val text = i.getStringExtra(Intent.EXTRA_TEXT)
+            if (text.isNullOrBlank()) return
+            json.put("text", text)
+        } else {
+            val mime = contentResolver.getType(uri) ?: i.type ?: "application/octet-stream"
+            val id = nextShareId++
+            shared[id] = uri to mime
+            json.put("id", id).put("name", displayName(uri) ?: "file").put("mime", mime)
+        }
+        i.action = null   // so a rotation or recreate does not handle the same share twice
+        pendingShare = json.toString()
+        deliverShare()
+    }
+
+    private fun deliverShare() {
+        val json = pendingShare ?: return
+        if (!pageReady) return   // delivered from onPageFinished once the dashboard has loaded
+        pendingShare = null
+        web.evaluateJavascript("window.onShared && window.onShared($json)", null)
     }
 
     private fun waitForServerThenLoad() {
