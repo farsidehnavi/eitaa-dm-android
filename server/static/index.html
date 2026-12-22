@@ -144,6 +144,21 @@ ul.fails li{padding:3px 0;border-bottom:1px solid var(--line)}
   <section class="panel" id="contactsPanel">
     <h2>چت‌های خصوصی</h2>
     <p class="muted" id="peopleInfo"></p>
+    <div id="kwBox" style="margin:10px 0 4px;padding:10px;border:1px solid var(--line);border-radius:6px">
+      <div class="row">
+        <input type="text" id="kwTerm" class="grow" placeholder="کلمه‌ای که در پیام‌ها آمده (مثلاً SPEED)" dir="auto">
+        <button id="kwFast" class="primary" title="از ایتا می‌خواهد همه‌ی پیام‌ها را برای این کلمه بگردد؛ چند دقیقه">جستجوی سریع</button>
+        <button id="kwSlow" title="هر چت را جداگانه می‌پرسد؛ کامل‌تر ولی ساعت‌ها طول می‌کشد و قابل ادامه است">جستجوی دقیق (آهسته)</button>
+        <button id="kwStop" class="hidden">توقف</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <label><input type="checkbox" id="kwOnly"> فقط افراد دارای این کلمه <span id="kwHits" class="muted"></span></label>
+        <label><input type="checkbox" id="kwInList"> جستجوی دقیق فقط در لیست فعلی</label>
+        <button id="kwClear" class="hidden">پاک کردن نتیجه‌ی این کلمه</button>
+      </div>
+      <div class="bar hidden" id="kwBar"><i></i></div>
+      <p class="muted" id="kwInfo" style="margin:6px 0 0"></p>
+    </div>
     <div class="row" style="margin:12px 0">
       <input type="text" id="q" class="grow" placeholder="جستجوی نام، نام کاربری یا شماره">
       <label><input type="checkbox" id="onlyPhone"> دارای شماره</label>
@@ -235,9 +250,13 @@ const nf = n => Number(n || 0).toLocaleString('fa-IR');
 const fmtDate = ts => ts ? new Date(ts * 1000).toLocaleString('fa-IR', {year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
 const fmtDur = sec => { sec = Math.round(sec); if (sec < 90) return nf(sec) + ' ثانیه'; const m = sec / 60; if (m < 90) return nf(Math.round(m)) + ' دقیقه'; const h = m / 60; if (h < 48) return nf(h.toFixed(1)) + ' ساعت'; return nf((h / 24).toFixed(1)) + ' روز'; };
 
+/* the word chosen for "only people who wrote/received this word" (after a word search), or '' */
+const kwKey = x => x.trim().toLowerCase().replace(/\u064a/g, '\u06cc').replace(/\u0643/g, '\u06a9');
+const kwActive = () => ($('kwOnly').checked && $('kwTerm').value.trim().length >= 2) ? $('kwTerm').value.trim() : '';
 function filterParams(extra = {}) {
   const p = new URLSearchParams({q: $('q').value, only_phone: $('onlyPhone').checked, skip_messaged: $('skipMessaged').checked,
     sort: $('sort').value, order: S.order, ...extra});
+  const kw = kwActive(); if (kw) p.set('kw', kw);
   return p;
 }
 
@@ -277,7 +296,7 @@ async function refreshStatus() {
   $('diagBtn').classList.toggle('hidden', !(st.logged_in && !S.scanning));
   $('scanBar').classList.toggle('hidden', !S.scanning);
   if (S.scanning) $('scanBar').firstElementChild.style.width = Math.min(100, sc.seen / S.batchSize * 100) + '%';
-  S.scan = sc;
+  S.scan = sc; S.lastStatus = st; renderKeyword(st);
   S.totalSaved = st.contacts; $('peopleInfo').textContent = st.contacts ? `${nf(st.contacts)} نفر ذخیره شده، ${nf(st.with_phone)} نفر دارای شماره‌اند.` : 'هنوز کسی ذخیره نشده.';
   if (S.scanning) loadContacts(true);
   updateSendPanel();
@@ -624,7 +643,7 @@ $('startBtn').onclick = async () => {
   $('sendErr').textContent = '';
   const body = {text: $('text').value, mode: mode(), ids: [...S.ticked], n: Number($({first: 'nFirst', last: 'nLast', random: 'nRandom'}[mode()] || 'nFirst').value) || 0,
     date_from: mode() === 'range' ? dateBounds().from : 0, date_to: mode() === 'range' ? dateBounds().to : 0,
-    q: $('q').value, only_phone: $('onlyPhone').checked, skip_messaged: $('skipMessaged').checked, sort: $('sort').value, order: S.order,
+    q: $('q').value, only_phone: $('onlyPhone').checked, skip_messaged: $('skipMessaged').checked, sort: $('sort').value, order: S.order, kw: kwActive(),
     delay_min: Number($('dMin').value) || 6, delay_max: Number($('dMax').value) || 14,
     media_id: $('msgType').value === 'text' ? null : (S.media && S.media.id), show_label: $('showLabel').checked};
   try { await api('/api/campaigns', {method: 'POST', body}); } catch (e) { $('sendErr').textContent = e.message; return; }
@@ -681,6 +700,54 @@ $('campBody').addEventListener('click', async e => {
   refreshCampaigns();
 });
 
+/* ---------- word search in messages ---------- */
+function renderKeyword(st) {
+  const k = st.keyword || {}, terms = st.keyword_terms || [];
+  S.kwRunning = k.state === 'running';
+  const mine = terms.find(x => x.key === kwKey($('kwTerm').value));
+  $('kwHits').textContent = mine ? `(${nf(mine.hits)} نفر)` : '';
+  $('kwClear').classList.toggle('hidden', !mine || S.kwRunning);
+  $('kwStop').classList.toggle('hidden', !S.kwRunning);
+  const busy = S.kwRunning || S.scanning || !S.loggedIn || $('kwTerm').value.trim().length < 2;
+  $('kwFast').disabled = busy; $('kwSlow').disabled = busy;
+  const perChat = S.kwRunning && k.method === 'chat' && k.total > 0;
+  $('kwBar').classList.toggle('hidden', !perChat);
+  let info = '';
+  if (k.state === 'running') {
+    if (k.method === 'global') info = `در حال جستجوی «${k.term}»: ${nf(k.pages)} صفحه، ${nf(k.messages)} پیام خوانده شد؛ ${nf(k.found)} نفر از لیست شما پیدا شد.`;
+    else {
+      info = `بررسی چت‌ها برای «${k.term}»: ${nf(k.done)} از ${nf(k.total)}؛ ${nf(k.found)} نفر پیدا شد.` + (k.rate > 0 ? ` حدود ${fmtDur((k.total - k.done) / k.rate)} مانده.` : '');
+      if (k.total) $('kwBar').firstElementChild.style.width = Math.min(100, k.done / k.total * 100) + '%';
+    }
+    if (k.note) info += ' ' + k.note;
+  } else if (k.state === 'done' || k.state === 'stopped') {
+    info = `${k.state === 'done' ? 'پایان جستجوی' : 'جستجوی'} «${k.term}»${k.state === 'stopped' ? ' (متوقف شد)' : ''}: ${nf(k.found)} نفر از لیست شما این کلمه را در چت‌هایشان دارند. ${k.note || ''}`;
+  } else if (k.state === 'error') info = k.note;
+  $('kwInfo').textContent = info; $('kwInfo').className = k.state === 'error' ? 'err' : 'muted';
+  if (S.kwPrev === 'running' && k.state !== 'running' && k.found > 0 && k.term) {  // just finished: show only the matches
+    $('kwTerm').value = k.term; $('kwOnly').checked = true; reloadSoon();
+  }
+  S.kwPrev = k.state;
+}
+async function kwStart(method) {
+  const term = $('kwTerm').value.trim(), inList = method === 'chat' && $('kwInList').checked;
+  if (method === 'chat' && !confirm(`جستجوی دقیق برای هر چت یک درخواست می‌فرستد؛ برای ${nf(inList ? S.total : S.totalSaved)} چت ممکن است ساعت‌ها طول بکشد. هر لحظه می‌توانید متوقف کنید و بعداً از همان‌جا ادامه دهید. شروع شود؟`)) return;
+  try {
+    await api('/api/keyword/start', {method: 'POST', body: {term, method, in_list: inList, q: $('q').value, only_phone: $('onlyPhone').checked, skip_messaged: $('skipMessaged').checked}});
+  } catch (e) { alert(e.message); }
+  refreshStatus();
+}
+$('kwFast').onclick = () => kwStart('global');
+$('kwSlow').onclick = () => kwStart('chat');
+$('kwStop').onclick = async () => { await api('/api/keyword/stop', {method: 'POST'}); refreshStatus(); };
+$('kwClear').onclick = async () => {
+  if (!confirm('نتیجه‌ی ذخیره‌شده‌ی این کلمه پاک شود؟')) return;
+  try { await api('/api/keyword/clear', {method: 'POST', body: {term: $('kwTerm').value}}); } catch (e) { alert(e.message); }
+  $('kwOnly').checked = false; reloadSoon(); refreshStatus();
+};
+$('kwOnly').addEventListener('change', reloadSoon);
+$('kwTerm').addEventListener('input', () => { if (S.lastStatus) renderKeyword(S.lastStatus); if ($('kwOnly').checked) reloadSoon(); });
+
 /* ---------- delete all contacts ---------- */
 $('deleteAllBtn').onclick = async () => {
   const total = S.totalSaved || 0;
@@ -696,7 +763,7 @@ $('deleteAllBtn').onclick = async () => {
 /* ---------- boot ---------- */
 async function tick() {
   await refreshStatus(); await refreshBatches(); await refreshCampaigns();
-  setTimeout(tick, S.scanning || S.hasActive ? 2000 : 6000);
+  setTimeout(tick, S.scanning || S.hasActive || S.kwRunning ? 2000 : 6000);
 }
 updateOrderBtn(); loadContacts(); tick();
 </script>

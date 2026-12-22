@@ -93,6 +93,30 @@ class Client(AccountClient):
         return value
 
 
+    async def raw_search_global(self, term, rate=0, peer=None, msg_id=0):
+        """messages.searchGlobal: one page (up to 100) of messages anywhere in the account that contain the word."""
+        params = {"q": term, "filter": {"_": "inputMessagesFilterEmpty"}, "min_date": 0, "max_date": 0,
+                  "offset_rate": rate, "offset_peer": peer or {"_": "inputPeerEmpty"}, "offset_id": msg_id, "limit": 100}
+        async with self._lock:
+            self._require_authorized()
+            value = (await self._read_rpc("messages.searchGlobal", params)).result
+            if not isinstance(value, dict) or "messages" not in value:
+                raise RuntimeError("پاسخ غیرمنتظره از ایتا هنگام جستجوی کلمه")
+            self._cache_entities(value.get("users", []) + value.get("chats", []))
+        return value
+
+    async def raw_search_peer(self, peer, term):
+        """messages.search inside one chat: do any messages contain the word? (asks for one, reads the count)"""
+        params = {"peer": peer, "q": term, "filter": {"_": "inputMessagesFilterEmpty"}, "min_date": 0, "max_date": 0,
+                  "offset_id": 0, "add_offset": 0, "limit": 1, "max_id": 0, "min_id": 0, "hash": 0}
+        async with self._lock:
+            self._require_authorized()
+            value = (await self._read_rpc("messages.search", params)).result
+            if not isinstance(value, dict) or "messages" not in value:
+                raise RuntimeError("پاسخ غیرمنتظره از ایتا هنگام جستجوی کلمه")
+        return value
+
+
 # ---------------------------------------------------------------- database
 db = sqlite3.connect(DB_FILE, check_same_thread=False)
 db.row_factory = sqlite3.Row
@@ -102,6 +126,8 @@ CREATE TABLE IF NOT EXISTS contacts(
   id INTEGER PRIMARY KEY, access_hash INTEGER, name TEXT DEFAULT '', username TEXT,
   phone TEXT, last_date INTEGER DEFAULT 0, unread INTEGER DEFAULT 0, is_contact INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS keyword_hits(term TEXT, contact_id INTEGER, PRIMARY KEY(term, contact_id));
+CREATE TABLE IF NOT EXISTS keyword_done(term TEXT, contact_id INTEGER, PRIMARY KEY(term, contact_id));
 CREATE TABLE IF NOT EXISTS batches(
   n INTEGER PRIMARY KEY, status TEXT, chats INTEGER DEFAULT 0, people INTEGER DEFAULT 0, newest INTEGER, oldest INTEGER,
   end_anchor TEXT, final INTEGER DEFAULT 0, note TEXT DEFAULT '', scanned_at INTEGER DEFAULT 0);
@@ -236,6 +262,8 @@ async def status():
         "login": login,
         "scan": {k: v for k, v in scan.items() if k != "stop"},
         "batch_size": BATCH,
+        "keyword": {k: v for k, v in kw.items() if k != "stop"},
+        "keyword_terms": keyword_terms(),
         **contact_counts(),
     }
 
@@ -613,8 +641,17 @@ async def diagnose():
 
 
 # ---------------------------------------------------------------- contacts list
-def contact_query(q="", only_phone=False, skip_messaged=False, sort="last_date", order="desc", date_from=0, date_to=0):
+def kw_key(term):
+    """One key for a word however it is typed: case folded, Arabic yeh/kaf written as the Persian letters."""
+    return term.strip().casefold().replace("\u064a", "\u06cc").replace("\u0643", "\u06a9")
+
+
+def contact_query(q="", only_phone=False, skip_messaged=False, sort="last_date", order="desc", date_from=0, date_to=0,
+                  kw=""):
     where, args = ["1=1"], []
+    if kw.strip():  # only people whose chats contain this word (found earlier by the word search)
+        where.append("id IN (SELECT contact_id FROM keyword_hits WHERE term=?)")
+        args.append(kw_key(kw))
     if q.strip():
         like = f"%{q.strip()}%"
         where.append("(name LIKE ? OR username LIKE ? OR phone LIKE ?)")
@@ -639,8 +676,8 @@ def contact_query(q="", only_phone=False, skip_messaged=False, sort="last_date",
 @app.get("/api/contacts", dependencies=[Depends(auth)])
 async def contacts(q: str = "", only_phone: bool = False, skip_messaged: bool = False,
                    sort: str = "last_date", order: str = "desc", page: int = 1, size: int = 50,
-                   date_from: int = 0, date_to: int = 0):
-    where, args, order_by = contact_query(q, only_phone, skip_messaged, sort, order, date_from, date_to)
+                   date_from: int = 0, date_to: int = 0, kw: str = ""):
+    where, args, order_by = contact_query(q, only_phone, skip_messaged, sort, order, date_from, date_to, kw)
     total = db.execute(f"SELECT COUNT(*) FROM contacts WHERE {where}", args).fetchone()[0]
     size = max(10, min(size, 200))
     rows = db.execute(
@@ -664,8 +701,8 @@ def csv_response(header, rows, filename):
 @app.get("/api/export.csv", dependencies=[Depends(auth)])
 async def export_contacts(q: str = "", only_phone: bool = False, skip_messaged: bool = False,
                           sort: str = "last_date", order: str = "desc", unique_phone: bool = True,
-                          date_from: int = 0, date_to: int = 0):
-    where, args, order_by = contact_query(q, only_phone, skip_messaged, sort, order, date_from, date_to)
+                          date_from: int = 0, date_to: int = 0, kw: str = ""):
+    where, args, order_by = contact_query(q, only_phone, skip_messaged, sort, order, date_from, date_to, kw)
     rows = db.execute(f"SELECT id,name,username,phone,last_date FROM contacts WHERE {where} ORDER BY {order_by}",
                       args).fetchall()
     out, seen = [], set()
@@ -690,10 +727,240 @@ async def delete_all_contacts():
         raise HTTPException(409, "یک کمپین در حال اجرا یا متوقف‌شده است؛ ابتدا آن را تمام یا «توقف» کنید")
     n = db.execute("SELECT COUNT(*) FROM contacts").fetchone()[0]
     db.execute("DELETE FROM contacts")
+    db.execute("DELETE FROM keyword_hits")
+    db.execute("DELETE FROM keyword_done")
     db.execute("DELETE FROM batches")
     db.execute("DELETE FROM kv WHERE key='total_chats'")
     db.commit()
     return {"deleted": n}
+
+
+# ---------------------------------------------------------------- word search in messages
+kw = {"state": "idle", "term": "", "method": "", "pages": 0, "messages": 0, "found": 0, "unknown": 0,
+      "done": 0, "total": 0, "rate": 0.0, "note": "", "stop": False}
+kw_task = None
+MAX_SEARCH_PAGES = 3000
+
+
+def kw_variants(term):
+    """The word as typed, with Persian letters and with Arabic ones (ی/ي ک/ك), since both are common in chats."""
+    t = term.strip()
+    persian = t.replace("\u064a", "\u06cc").replace("\u0643", "\u06a9")
+    arabic = t.replace("\u06cc", "\u064a").replace("\u06a9", "\u0643")
+    return list(dict.fromkeys([t, persian, arabic]))
+
+
+def keyword_terms():
+    names = kv_get("kw_terms", {})
+    counts = {r[0]: r[1] for r in db.execute("SELECT term, COUNT(*) FROM keyword_hits GROUP BY term")}
+    checked = {r[0]: r[1] for r in db.execute("SELECT term, COUNT(*) FROM keyword_done GROUP BY term")}
+    return [{"key": k, "term": names.get(k, k), "hits": counts.get(k, 0), "checked": checked.get(k, 0)}
+            for k in sorted(set(counts) | set(checked))]
+
+
+def kw_count(key):
+    return db.execute("SELECT COUNT(*) FROM keyword_hits WHERE term=?", (key,)).fetchone()[0]
+
+
+async def kw_run_global(term):
+    """Ask Eitaa to search every message for the word, page by page, and note which private chats came up."""
+    key = kw_key(term)
+    known = {r[0] for r in db.execute("SELECT id FROM contacts")}
+    seen, reported = set(), 0
+    try:
+        for variant in kw_variants(term):
+            rate, peer, mid = 0, None, 0
+            while not kw["stop"] and kw["pages"] < MAX_SEARCH_PAGES:
+                try:
+                    value = await client.raw_search_global(variant, rate, peer, mid)
+                except AccountRPCError as exc:
+                    if exc.retry_after:
+                        kw["note"] = f"ایتا خواست {exc.retry_after} ثانیه صبر کنیم، در حال انتظار..."
+                        await asyncio.sleep(exc.retry_after + 1)
+                        kw["note"] = ""
+                        continue
+                    raise
+                msgs = [m for m in value["messages"] if m.get("_") == "message"]
+                kw["pages"] += 1
+                kw["messages"] += len(msgs)
+                reported = max(reported, int(value.get("count") or 0))
+                fresh = []
+                for m in msgs:
+                    try:
+                        k = peer_key(m["peer_id"])
+                    except Exception:
+                        continue
+                    if k[0] == PeerKind.USER and k[1] not in seen:
+                        seen.add(k[1])
+                        if k[1] in known:
+                            fresh.append(k[1])
+                if fresh:
+                    db.executemany("INSERT OR IGNORE INTO keyword_hits(term, contact_id) VALUES(?,?)", [(key, i) for i in fresh])
+                    db.commit()
+                kw["found"] = kw_count(key)
+                kw["unknown"] = len(seen - known)
+                if not msgs or value.get("_") != "messages.messagesSlice":
+                    break
+                last = msgs[-1]
+                rate = value.get("next_rate") or last.get("date", 0)
+                mid = last["id"]
+                try:
+                    p = client._peers.get(peer_key(last["peer_id"]))
+                    peer = p.to_input_peer() if p else None
+                except Exception:
+                    peer = None
+                await asyncio.sleep(0.3)
+        if kw["stop"]:
+            kw["state"], kw["note"] = "stopped", "جستجو متوقف شد. نتیجه‌های تا اینجا ذخیره شده‌اند."
+        elif kw["messages"] == 0:
+            kw["state"], kw["note"] = "done", ("ایتا هیچ پیامی برای این کلمه برنگرداند. اگر مطمئنید کلمه وجود دارد، "
+                                                "«جستجوی دقیق» را امتحان کنید (کندتر است ولی کامل‌تر).")
+        else:
+            kw["state"] = "done"
+            kw["note"] = ""
+            if kw["pages"] >= MAX_SEARCH_PAGES:
+                kw["note"] = "به سقف تعداد صفحه‌ها رسیدیم؛ برای اطمینان «جستجوی دقیق» را بزنید."
+            elif reported and kw["messages"] < reported:
+                kw["note"] = (f"ایتا {reported} پیام اعلام کرد ولی فقط {kw['messages']} تا خوانده شد؛ "
+                              "برای اطمینان «جستجوی دقیق» را بزنید.")
+            if kw["unknown"]:
+                kw["note"] = (kw["note"] + " " if kw["note"] else "") + \
+                    f"{kw['unknown']} نفر هم پیدا شد که هنوز اسکن نشده‌اند (در لیست نیستند)."
+    except Exception as exc:
+        kw["state"], kw["note"] = "error", f"جستجو با خطا متوقف شد: {rpc_msg(exc)}"
+
+
+async def kw_run_chat(term, ids):
+    """Exact but slow: ask each chat on its own whether it contains the word. Chats already checked are skipped."""
+    key = kw_key(term)
+    done_ids = {r[0] for r in db.execute("SELECT contact_id FROM keyword_done WHERE term=?", (key,))}
+    todo = [i for i in ids if i not in done_ids]
+    kw["total"], kw["done"] = len(ids), len(ids) - len(todo)
+    kw["found"] = kw_count(key)
+    started, errors_in_row, since_commit = time.time(), 0, 0
+    try:
+        for cid in todo:
+            if kw["stop"]:
+                break
+            row = db.execute("SELECT id, access_hash FROM contacts WHERE id=?", (cid,)).fetchone()
+            if row is None:
+                continue
+            peer = {"_": "inputPeerUser", "user_id": row["id"], "access_hash": row["access_hash"]}
+            while True:
+                try:
+                    value = await client.raw_search_peer(peer, term)
+                    errors_in_row = 0
+                    hit = (value.get("count") or 0) > 0 or any(m.get("_") == "message" for m in value["messages"])
+                    break
+                except AccountRPCError as exc:
+                    if exc.retry_after:
+                        kw["note"] = f"ایتا خواست {exc.retry_after} ثانیه صبر کنیم، در حال انتظار..."
+                        await asyncio.sleep(exc.retry_after + 1)
+                        kw["note"] = ""
+                        if kw["stop"]:
+                            hit = None
+                            break
+                        continue
+                    errors_in_row += 1       # e.g. a deleted account: skip this chat
+                    if errors_in_row >= 25:
+                        raise
+                    hit = False
+                    break
+            if hit is None:
+                break
+            if hit:
+                db.execute("INSERT OR IGNORE INTO keyword_hits(term, contact_id) VALUES(?,?)", (key, cid))
+            db.execute("INSERT OR IGNORE INTO keyword_done(term, contact_id) VALUES(?,?)", (key, cid))
+            kw["done"] += 1
+            since_commit += 1
+            if since_commit >= 25:
+                db.commit()
+                since_commit = 0
+                kw["found"] = kw_count(key)
+                elapsed = max(time.time() - started, 1)
+                kw["rate"] = round((kw["done"] - (len(ids) - len(todo))) / elapsed, 2)
+            await asyncio.sleep(0.12)
+        db.commit()
+        kw["found"] = kw_count(key)
+        if kw["stop"]:
+            kw["state"], kw["note"] = "stopped", "جستجو متوقف شد. دفعه‌ی بعد از همین‌جا ادامه می‌دهد."
+        else:
+            kw["state"], kw["note"] = "done", ""
+    except Exception as exc:
+        db.commit()
+        kw["state"], kw["note"] = "error", f"جستجو با خطا متوقف شد: {rpc_msg(exc)}"
+
+
+class KwStart(BaseModel):
+    term: str
+    method: str = "global"      # global = fast, asks Eitaa to search everything | chat = slow, asks every chat
+    fresh: bool = False         # forget earlier results for this word first
+    in_list: bool = False       # chat method: only the people in the current list
+    q: str = ""
+    only_phone: bool = False
+    skip_messaged: bool = False
+    date_from: int = 0
+    date_to: int = 0
+    kw: str = ""
+
+
+@app.post("/api/keyword/start", dependencies=[Depends(auth)])
+async def keyword_start(body: KwStart):
+    global kw_task
+    need_login()
+    term = body.term.strip()
+    if len(term) < 2:
+        raise HTTPException(400, "کلمه را بنویسید (حداقل ۲ حرف)")
+    if kw["state"] == "running":
+        raise HTTPException(409, "یک جستجو در حال اجراست")
+    if scan["state"] == "running":
+        raise HTTPException(409, "ابتدا صبر کنید اسکن چت‌ها تمام شود یا آن را متوقف کنید")
+    if body.method not in ("global", "chat"):
+        raise HTTPException(400, "روش جستجو نامعتبر است")
+    if db.execute("SELECT COUNT(*) FROM contacts").fetchone()[0] == 0:
+        raise HTTPException(400, "ابتدا چت‌ها را اسکن کنید")
+    key = kw_key(term)
+    names = kv_get("kw_terms", {})
+    names[key] = term
+    kv_set("kw_terms", names)
+    if body.fresh:
+        db.execute("DELETE FROM keyword_hits WHERE term=?", (key,))
+        db.execute("DELETE FROM keyword_done WHERE term=?", (key,))
+        db.commit()
+    kw.update(state="running", term=term, method=body.method, pages=0, messages=0, found=kw_count(key), unknown=0,
+              done=0, total=0, rate=0.0, note="", stop=False)
+    if body.method == "chat":
+        if body.in_list:
+            where, args, order_by = contact_query(body.q, body.only_phone, body.skip_messaged, "id", "asc",
+                                                  body.date_from, body.date_to, body.kw)
+            ids = [r[0] for r in db.execute(f"SELECT id FROM contacts WHERE {where} ORDER BY {order_by}", args)]
+        else:
+            ids = [r[0] for r in db.execute("SELECT id FROM contacts ORDER BY id")]
+        kw_task = asyncio.create_task(kw_run_chat(term, ids))
+    else:
+        kw_task = asyncio.create_task(kw_run_global(term))
+    return {"ok": True}
+
+
+@app.post("/api/keyword/stop", dependencies=[Depends(auth)])
+async def keyword_stop():
+    kw["stop"] = True
+    return {"ok": True}
+
+
+class KwClear(BaseModel):
+    term: str
+
+
+@app.post("/api/keyword/clear", dependencies=[Depends(auth)])
+async def keyword_clear(body: KwClear):
+    if kw["state"] == "running":
+        raise HTTPException(409, "یک جستجو در حال اجراست")
+    key = kw_key(body.term)
+    db.execute("DELETE FROM keyword_hits WHERE term=?", (key,))
+    db.execute("DELETE FROM keyword_done WHERE term=?", (key,))
+    db.commit()
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------- backup / restore
@@ -857,6 +1124,7 @@ class CampaignIn(BaseModel):
     show_label: bool = False
     date_from: int = 0   # mode "range": first day, as seconds since 1970 (0 = no limit)
     date_to: int = 0     # mode "range": last day, end of that day (0 = no limit)
+    kw: str = ""         # only people whose chats contain this word (after a word search)
 
 
 def campaign_row(cid):
@@ -1021,7 +1289,7 @@ async def create_campaign(body: CampaignIn):
             raise HTTPException(400, "حداقل یکی از دو تاریخ را وارد کنید")
         if dfrom > 0 and dto > 0 and dfrom > dto:
             raise HTTPException(400, "تاریخ شروع بعد از تاریخ پایان است")
-    where, args, order_by = contact_query(body.q, body.only_phone, body.skip_messaged, body.sort, body.order, dfrom, dto)
+    where, args, order_by = contact_query(body.q, body.only_phone, body.skip_messaged, body.sort, body.order, dfrom, dto, body.kw)
     if body.mode == "ids":
         ids = list(dict.fromkeys(body.ids))
     elif body.mode in ("first", "last", "random", "all", "range"):
