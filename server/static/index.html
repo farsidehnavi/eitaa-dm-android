@@ -95,7 +95,7 @@ ul.fails li{padding:3px 0;border-bottom:1px solid var(--line)}
 <body>
 <header>
   <h1>داشبورد ایتا دی‌ام</h1>
-  <div class="who"><span id="who">در حال بررسی...</span><button id="logoutBtn" class="hidden">خروج</button></div>
+  <div class="who"><span id="who">در حال بررسی...</span><span id="updated" class="muted" style="font-size:12px"></span><button id="reloadBtn" title="همه‌چیز را از سرور دوباره بخوان">بازخوانی</button><button id="logoutBtn" class="hidden">خروج</button></div>
 </header>
 
 <main>
@@ -238,8 +238,13 @@ ul.fails li{padding:3px 0;border-bottom:1px solid var(--line)}
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(path, opts = {}) {
-  const r = await fetch(path, {method: opts.method || 'GET', headers: {'Content-Type': 'application/json'},
-    body: opts.body ? JSON.stringify(opts.body) : undefined});
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), opts.timeout || 20000);
+  let r;
+  try {
+    r = await fetch(path, {method: opts.method || 'GET', headers: {'Content-Type': 'application/json'}, signal: ctl.signal,
+      body: opts.body ? JSON.stringify(opts.body) : undefined});
+  } catch (e) { throw new Error(e.name === 'AbortError' ? 'سرور جواب نداد' : (e.message || 'خطای شبکه')); }
+  finally { clearTimeout(timer); }
   let data = null; try { data = await r.json(); } catch (e) {}
   if (!r.ok) throw new Error((data && data.detail) || r.statusText);
   return data;
@@ -291,6 +296,7 @@ async function refreshStatus() {
   if (!st.logged_in && st.login.error && !$('loginErr').textContent) $('loginErr').textContent = st.login.error;
   $('who').textContent = st.logged_in && st.me ? [st.me.name, st.me.phone].filter(Boolean).join('  ') : 'وارد نشده‌اید';
   const sc = st.scan;
+  const wasScanning = S.scanning;
   S.scanning = sc.state === 'running';
   $('stopScanBtn').classList.toggle('hidden', !S.scanning);
   $('diagBtn').classList.toggle('hidden', !(st.logged_in && !S.scanning));
@@ -298,7 +304,7 @@ async function refreshStatus() {
   if (S.scanning) $('scanBar').firstElementChild.style.width = Math.min(100, sc.seen / S.batchSize * 100) + '%';
   S.scan = sc; S.lastStatus = st; renderKeyword(st);
   S.totalSaved = st.contacts; $('peopleInfo').textContent = st.contacts ? `${nf(st.contacts)} نفر ذخیره شده، ${nf(st.with_phone)} نفر دارای شماره‌اند.` : 'هنوز کسی ذخیره نشده.';
-  if (S.scanning) loadContacts(true);
+  if (S.scanning) loadContacts(true); else if (wasScanning) { loadContacts(true); refreshBatches(); }
   updateSendPanel();
 }
 $('stopScanBtn').onclick = async () => { await api('/api/scan/stop', {method: 'POST'}); refreshStatus(); };
@@ -354,7 +360,7 @@ async function importFiles(files) {
   const msgs = [];
   for (const f of files) {
     try {
-      const r = await api('/api/import', {method: 'POST', body: {csv: await f.text()}});
+      const r = await api('/api/import', {method: 'POST', timeout: 120000, body: {csv: await f.text()}});
       msgs.push(`${f.name}: ${nf(r.imported)} نفر` + (r.batch ? ` (دسته ${nf(r.batch)})` : '') + (r.skipped ? `، ${nf(r.skipped)} ردیف خراب رد شد` : ''));
     } catch (err) { msgs.push(`${f.name}: ${err.message}`); }
   }
@@ -362,7 +368,7 @@ async function importFiles(files) {
   S.page = 1; loadContacts(); refreshStatus(); refreshBatches();
 }
 ['import', 'batchImport'].forEach(p => {
-  $(p + 'Btn').onclick = () => $(p + 'File').click();
+  $(p + 'Btn').onclick = () => window.AndroidBridge ? window.AndroidBridge.importFiles() : $(p + 'File').click();
   $(p + 'File').onchange = e => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) importFiles(fs); };
 });
 
@@ -762,9 +768,24 @@ $('deleteAllBtn').onclick = async () => {
 
 /* ---------- boot ---------- */
 async function tick() {
-  await refreshStatus(); await refreshBatches(); await refreshCampaigns();
-  setTimeout(tick, S.scanning || S.hasActive || S.kwRunning ? 2000 : 6000);
+  if (S.ticking && Date.now() - S.tickStart < 25000) return;   // one at a time (a stuck one is given up after 25 s)
+  S.ticking = true; S.tickStart = Date.now(); clearTimeout(S.tickTimer);
+  try {
+    await refreshStatus(); await refreshBatches(); await refreshCampaigns();
+    S.lastOk = Date.now(); $('updated').textContent = 'به‌روز: ' + new Date().toLocaleTimeString('fa-IR');
+  } catch (e) { console.error('tick failed', e); }
+  finally {
+    S.ticking = false;
+    S.tickTimer = setTimeout(tick, S.scanning || S.hasActive || S.kwRunning ? 2000 : 6000);
+  }
 }
+window.refreshAll = () => { S.ticking = false; tick(); loadContacts(true); };
+$('reloadBtn').onclick = () => window.refreshAll();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) window.refreshAll(); });
+window.addEventListener('focus', () => window.refreshAll());
+window.addEventListener('pageshow', () => window.refreshAll());
+window.addEventListener('online', () => window.refreshAll());
+setInterval(() => { if (Date.now() - (S.lastOk || 0) > 30000) { S.ticking = false; tick(); } }, 10000);  // watchdog
 updateOrderBtn(); loadContacts(); tick();
 </script>
 </body>

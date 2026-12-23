@@ -203,7 +203,27 @@ async def lifespan(app):
             t.cancel()
 
 
+class NoStore:
+    """Plain ASGI middleware: API answers are never cached by the browser or web view (streams are left alone)."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith("/api/"):
+            return await self.app(scope, receive, send)
+
+        async def send_no_store(message):
+            if message["type"] == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
+                headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_no_store)
+
+
 app = FastAPI(lifespan=lifespan)
+app.add_middleware(NoStore)
 security = HTTPBasic()
 
 

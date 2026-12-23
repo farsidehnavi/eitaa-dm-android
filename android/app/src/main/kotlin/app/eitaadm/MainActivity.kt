@@ -12,6 +12,7 @@ import android.os.Environment
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.JavascriptInterface
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Base64
@@ -29,6 +30,8 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.text.NumberFormat
+import java.util.Locale
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 
@@ -42,6 +45,78 @@ class MainActivity : Activity() {
     private var pendingShare: String? = null   // JSON for window.onShared in the page
     private var pageReady = false
 
+    /** Functions the dashboard page can call. */
+    inner class Bridge {
+        /** Pick batch/backup files and import them. Done here, not in the page, so a slow phone cannot lose the result. */
+        @JavascriptInterface
+        fun importFiles() {
+            runOnUiThread {
+                val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                try {
+                    startActivityForResult(i, IMPORT_REQUEST)
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "باز کردن انتخاب فایل ممکن نشد: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun importUris(uris: List<Uri>) {
+        Thread {
+            val nf = NumberFormat.getIntegerInstance(Locale("fa", "IR"))
+            val lines = ArrayList<String>()
+            for (u in uris) {
+                val name = displayName(u) ?: "فایل"
+                try {
+                    val bytes = contentResolver.openInputStream(u)?.use { it.readBytes() } ?: throw RuntimeException("فایل خوانده نشد")
+                    if (bytes.isEmpty()) { lines.add("$name: فایل خالی است"); continue }
+                    val body = JSONObject().put("csv", bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")).toString()
+                    val conn = URL("http://127.0.0.1:${Config.PORT}/api/import").openConnection() as HttpURLConnection
+                    conn.requestMethod = "POST"
+                    conn.doOutput = true
+                    conn.connectTimeout = 15000
+                    conn.readTimeout = 180000
+                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    conn.setRequestProperty("Authorization", "Basic " + Base64.encodeToString("app:${Config.password(this)}".toByteArray(), Base64.NO_WRAP))
+                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    val code = conn.responseCode
+                    val resp = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                    if (code in 200..299) {
+                        val j = JSONObject(resp)
+                        lines.add("$name: ${nf.format(j.optInt("imported"))} نفر وارد شد" +
+                            (if (j.has("batch")) " (دسته ${nf.format(j.optInt("batch"))})" else "") +
+                            (if (j.optInt("skipped") > 0) "، ${nf.format(j.optInt("skipped"))} ردیف خراب رد شد" else ""))
+                    } else {
+                        val detail = try { JSONObject(resp).optString("detail") } catch (e: Exception) { "" }
+                        lines.add("$name: ${detail.ifBlank { resp.take(200) }} (کد $code)")
+                    }
+                } catch (e: Exception) {
+                    lines.add("$name: خطا: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+            runOnUiThread {
+                AlertDialog.Builder(this).setTitle("وارد کردن فایل‌ها").setMessage(lines.joinToString("\n")).setPositiveButton("باشه", null).show()
+                refreshPage()
+            }
+        }.start()
+    }
+
+    /** Ask the dashboard page to reload everything it shows. */
+    private fun refreshPage() {
+        if (pageReady) web.evaluateJavascript("window.refreshAll && window.refreshAll()", null)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        web.onResume()
+        web.resumeTimers()
+        refreshPage()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         web = WebView(this)
@@ -53,6 +128,7 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(service) else startService(service)
 
         web.settings.javaScriptEnabled = true
+        web.addJavascriptInterface(Bridge(), "AndroidBridge")
         web.settings.domStorageEnabled = true
         web.webViewClient = object : WebViewClient() {
             override fun onReceivedHttpAuthRequest(view: WebView, handler: HttpAuthHandler, host: String, realm: String) {
@@ -216,6 +292,15 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == IMPORT_REQUEST) {
+            if (resultCode == RESULT_OK && data != null) {
+                val uris = ArrayList<Uri>()
+                data.clipData?.let { c -> for (n in 0 until c.itemCount) uris.add(c.getItemAt(n).uri) }
+                if (uris.isEmpty()) data.data?.let { uris.add(it) }
+                if (uris.isNotEmpty()) importUris(uris)
+            }
+            return
+        }
         if (requestCode == FILE_REQUEST) {
             fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
             fileCallback = null
@@ -232,5 +317,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val FILE_REQUEST = 42
+        private const val IMPORT_REQUEST = 43
     }
 }
