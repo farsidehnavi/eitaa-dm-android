@@ -93,13 +93,21 @@ class Client(AccountClient):
         return value
 
 
-    async def raw_search_global(self, term, rate=0, peer=None, msg_id=0):
-        """messages.searchGlobal: one page (up to 100) of messages anywhere in the account that contain the word."""
-        params = {"q": term, "filter": {"_": "inputMessagesFilterEmpty"}, "min_date": 0, "max_date": 0,
-                  "offset_rate": rate, "offset_peer": peer or {"_": "inputPeerEmpty"}, "offset_id": msg_id, "limit": 100}
+    async def raw_search_global(self, term, rate=0, peer=None, msg_id=0, ext=True):
+        """One page (up to 100) of messages anywhere in the account that contain the word.
+        ext=True uses Eitaa's own messages.searchGlobalExt (what its web app uses); ext=False the standard
+        Telegram-style messages.searchGlobal, which Eitaa's server may refuse (INVALID_CONSTRUCTOR)."""
+        if ext:
+            method = "messages.searchGlobalExt"
+            params = {"flags": 0, "q": term, "offset_date": rate, "offset_peer": peer or {"_": "inputPeerEmpty"},
+                      "offset_id": msg_id, "limit": 100}
+        else:
+            method = "messages.searchGlobal"
+            params = {"q": term, "filter": {"_": "inputMessagesFilterEmpty"}, "min_date": 0, "max_date": 0,
+                      "offset_rate": rate, "offset_peer": peer or {"_": "inputPeerEmpty"}, "offset_id": msg_id, "limit": 100}
         async with self._lock:
             self._require_authorized()
-            value = (await self._read_rpc("messages.searchGlobal", params)).result
+            value = (await self._read_rpc(method, params)).result
             if not isinstance(value, dict) or "messages" not in value:
                 raise RuntimeError("پاسخ غیرمنتظره از ایتا هنگام جستجوی کلمه")
             self._cache_entities(value.get("users", []) + value.get("chats", []))
@@ -249,6 +257,7 @@ FA_RPC = {
     "CHAT_WRITE_FORBIDDEN": "اجازه ارسال به این چت وجود ندارد",
     "PEER_FLOOD": "ایتا ارسال را محدود کرده است",
     "MESSAGE_ID_INVALID": "پیام منبع پیدا نشد",
+    "INVALID_CONSTRUCTOR": "ایتا این نوع درخواست را قبول نکرد",
 }
 
 
@@ -756,7 +765,7 @@ async def delete_all_contacts():
 
 
 # ---------------------------------------------------------------- word search in messages
-kw = {"state": "idle", "term": "", "method": "", "pages": 0, "messages": 0, "found": 0, "unknown": 0,
+kw = {"state": "idle", "term": "", "method": "", "api": "", "pages": 0, "messages": 0, "found": 0, "unknown": 0,
       "done": 0, "total": 0, "rate": 0.0, "note": "", "stop": False}
 kw_task = None
 MAX_SEARCH_PAGES = 3000
@@ -787,17 +796,22 @@ async def kw_run_global(term):
     key = kw_key(term)
     known = {r[0] for r in db.execute("SELECT id FROM contacts")}
     seen, reported = set(), 0
+    use_ext = True      # Eitaa's own search first; the standard one if Eitaa refuses it on the very first request
+    kw["api"] = "ext"
     try:
         for variant in kw_variants(term):
             rate, peer, mid = 0, None, 0
             while not kw["stop"] and kw["pages"] < MAX_SEARCH_PAGES:
                 try:
-                    value = await client.raw_search_global(variant, rate, peer, mid)
+                    value = await client.raw_search_global(variant, rate, peer, mid, ext=use_ext)
                 except AccountRPCError as exc:
                     if exc.retry_after:
                         kw["note"] = f"ایتا خواست {exc.retry_after} ثانیه صبر کنیم، در حال انتظار..."
                         await asyncio.sleep(exc.retry_after + 1)
                         kw["note"] = ""
+                        continue
+                    if use_ext and kw["pages"] == 0:
+                        use_ext, kw["api"] = False, "standard"
                         continue
                     raise
                 msgs = [m for m in value["messages"] if m.get("_") == "message"]
@@ -848,6 +862,9 @@ async def kw_run_global(term):
                     f"{kw['unknown']} نفر هم پیدا شد که هنوز اسکن نشده‌اند (در لیست نیستند)."
     except Exception as exc:
         kw["state"], kw["note"] = "error", f"جستجو با خطا متوقف شد: {rpc_msg(exc)}"
+        if getattr(exc, "rpc_type", "") == "INVALID_CONSTRUCTOR":
+            kw["note"] = ("ایتا جستجوی سراسری پیام‌ها را برای این برنامه قبول نکرد (INVALID_CONSTRUCTOR). "
+                          "«جستجوی دقیق (آهسته)» را امتحان کنید.")
 
 
 async def kw_run_chat(term, ids):
@@ -909,6 +926,8 @@ async def kw_run_chat(term, ids):
     except Exception as exc:
         db.commit()
         kw["state"], kw["note"] = "error", f"جستجو با خطا متوقف شد: {rpc_msg(exc)}"
+        if getattr(exc, "rpc_type", "") == "INVALID_CONSTRUCTOR":
+            kw["note"] = "ایتا جستجوی پیام‌ها را برای این برنامه قبول نکرد (INVALID_CONSTRUCTOR)."
 
 
 class KwStart(BaseModel):
@@ -947,7 +966,7 @@ async def keyword_start(body: KwStart):
         db.execute("DELETE FROM keyword_hits WHERE term=?", (key,))
         db.execute("DELETE FROM keyword_done WHERE term=?", (key,))
         db.commit()
-    kw.update(state="running", term=term, method=body.method, pages=0, messages=0, found=kw_count(key), unknown=0,
+    kw.update(state="running", term=term, method=body.method, api="", pages=0, messages=0, found=kw_count(key), unknown=0,
               done=0, total=0, rate=0.0, note="", stop=False)
     if body.method == "chat":
         if body.in_list:
