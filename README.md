@@ -29,3 +29,7 @@ Keep the same keystore forever, or new builds cannot be installed over old ones.
 ## Layout
 `server/` the dashboard (FastAPI) · `android/` the app (Kotlin + Chaquopy) · `vendor/fnceitaa/` the Eitaa client ·
 `android/assemble.sh` copies the shared code into the app before a build.
+
+## New: forward last Saved Messages item
+
+In the compose panel choose **آخرین پیام ذخیره‌شده**, press **خواندن آخرین پیام از پیام‌های ذخیره‌شده**, review the preview, pick recipients, then send. The app copies or forwards that existing message (no re-upload). Optional checkbox shows the «forwarded from» label.
